@@ -15,9 +15,9 @@ jobs:
           mkdir -p ~/.ssh
           echo "${{ secrets.BITBUCKET_SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H bitbucket.org >> ~/.ssh/known_hosts
+          ssh-keyscan -H ssh.bitbucket.org >> ~/.ssh/known_hosts
       - name: Push
         run: |
-          git remote add bitbucket git@bitbucket.org:damoyri/subscription.git
+          git remote add bitbucket git@ssh.bitbucket.org:damoyri/subscription.git
           git push --force --all bitbucket
           git push --force --tags bitbucket
