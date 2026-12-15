@@ -34,7 +34,7 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/xray"
           mkdir -p "$dir"
-          base="https://github.com/XTLS/Xray-core/releases"
+          base="https://github.com"
           get() {
             curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --max-time 120 \
               -o "$RUNNER_TEMP/xray.zip" "$1"
@@ -71,7 +71,7 @@ jobs:
 
       - name: Сохранение и пуш изменений в GitHub
         run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.email "github-actions[bot]@https://github.com"
           git config --local user.name "github-actions[bot]"
           git add subscription.json
           if git diff --staged --quiet; then
@@ -119,10 +119,12 @@ jobs:
           # printf с переводом строки в конце: ключ без финального \n ssh отвергает как «invalid format»
           printf '%s\n' "$BITBUCKET_SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H bitbucket.org >> ~/.ssh/known_hosts
+          ssh-keyscan -H ssh.bitbucket.org >> ~/.ssh/known_hosts
 
           if ! git remote get-url bitbucket > /dev/null 2>&1; then
-            git remote add bitbucket git@bitbucket.org:damoyri/subscription.git
+            git remote add bitbucket git@ssh.bitbucket.org:damoyri/subscription.git
+          else
+            git remote set-url bitbucket git@ssh.bitbucket.org:damoyri/subscription.git
           fi
 
           git push --force --all bitbucket
