@@ -4,7 +4,8 @@
 Источники: PAID_SUB_URL (платные, проверяются), PAID_SUB_URL_2 (бесплатные/«бесконечные»).
 В коде и в логах НЕТ ссылок на подписки (метки обезличены), dead.txt отключён (токены).
 Шапка (#profile-title, #support-url, #announce) пишется в subscription.json над vless://.
-Быстрые сверху, ⚡ = вероятно быстрый (замер с раннера в США).
+Быстрые сверху, ⚡ = вероятно быстрый. Замер с раннера (США); для Америк задержка
+умножается на поправочный коэффициент (реальная из РФ выше), Европа/Азия — как есть.
 Защиты: нет ядра/интернета/рабочих < MIN_WORKING -> подписку не трогаем.
 """
 import atexit
@@ -54,7 +55,7 @@ RETRY_FAILED = True
 TIME_BUDGET_SEC = int(os.environ.get("TIME_BUDGET_SEC", 16 * 60))
 MAX_TO_CHECK = 6000
 MIN_WORKING = 10
-MAX_REJECT_SHARE = 0.5        # <- ВАЖНО: эта строка обязана быть (из-за её потери был NameError)
+MAX_REJECT_SHARE = 0.5
 ALLOW_PRIVATE_HOSTS = False
 
 CONNECT_TIMEOUT = 4.0
@@ -96,6 +97,18 @@ SHOW_LATENCY_MS = True
 KEEP_UNKNOWN_NAMES = True
 FAST_MS = 450
 FAST_MARK = "⚡"
+
+# Поправка к замеру с раннера (США): для Америк он сильно занижает реальную
+# задержку из РФ, поэтому умножаем. Европа/Азия — как есть (1.0).
+LATENCY_MULTIPLIER_DEFAULT = 1.0
+LATENCY_MULTIPLIER = {
+    "US": 3.0, "CA": 3.0, "MX": 3.0, "BR": 3.0, "AR": 3.0, "CL": 3.0,
+    "CO": 3.0, "PE": 3.0, "VE": 3.0, "EC": 3.0, "BO": 3.0, "UY": 3.0,
+    "PY": 3.0, "CR": 3.0, "PA": 3.0, "GT": 3.0, "HN": 3.0, "NI": 3.0,
+    "SV": 3.0, "DO": 3.0, "CU": 3.0, "PR": 3.0, "TT": 3.0, "JM": 3.0,
+    "BB": 3.0, "BS": 3.0, "BZ": 3.0, "GY": 3.0, "SR": 3.0, "AW": 3.0,
+    "CW": 3.0, "VG": 3.0, "KY": 3.0, "BM": 3.0, "GL": 3.0,
+}
 
 HEADER_TITLE = "🦡 Барсук"
 HEADER_SUPPORT_URL = "https://t.me/dufu_w"
@@ -477,6 +490,7 @@ def code_to_flag(code: str) -> str:
     return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code)
 
 def classify(cfg: str):
+    """(группа, ключ сортировки, базовое название, код страны)."""
     name = get_name(cfg)
     low = name.lower()
     codes = []
@@ -486,19 +500,19 @@ def classify(cfg: str):
             codes.append(c)
     if "anycast" in low or "any-cast" in low:
         label = "🌐 Общий" + "".join(" " + code_to_flag(c) for c in codes)
-        return 1, label, label
+        return 1, label, label, (codes[0] if codes else "")
     if not codes:
         for pattern, c in _EN_FALLBACK:
             if re.search(pattern, low):
                 codes = [c]
                 break
     if not codes:
-        return 2, "", "🌐 Неизвестно"
+        return 2, "", "🌐 Неизвестно", ""
     code = codes[0]
     label = f"{code_to_flag(code)} {COUNTRIES_RU[code]}"
     if code == "RU":
-        return 3, "", label
-    return 0, COUNTRIES_RU[code], label
+        return 3, "", label, code
+    return 0, COUNTRIES_RU[code], label, code
 
 def set_name(cfg: str, name: str) -> str:
     if cfg.lower().startswith("vmess://"):
@@ -520,17 +534,19 @@ def service_tag(name: str) -> str:
 def arrange_and_rename(chosen: list) -> list:
     rows = []
     for lat, order, cfg in chosen:
-        group, sort_name, label = classify(cfg)
-        if 0 < lat < MAX_LATENCY_MS:
+        group, sort_name, label, code = classify(cfg)
+        mult = LATENCY_MULTIPLIER.get(code, LATENCY_MULTIPLIER_DEFAULT)
+        eff = lat * mult if (lat is not None and 0 < lat < MAX_LATENCY_MS) else lat
+        if 0 < eff < MAX_LATENCY_MS:
             bucket = 0
-        elif lat == float("inf"):
+        elif eff == float("inf"):
             bucket = 2
         else:
             bucket = 1
-        rows.append((bucket, lat if SORT_BY_LATENCY else 0, order, group, label, cfg, lat))
+        rows.append((bucket, eff if SORT_BY_LATENCY else 0, order, group, label, cfg, eff))
     rows.sort(key=lambda r: r[:3])
     counters, out = Counter(), []
-    for bucket, _, order, group, label, cfg, lat in rows:
+    for bucket, _, order, group, label, cfg, eff in rows:
         orig = clean_name(get_name(cfg))
         if group == 2 and KEEP_UNKNOWN_NAMES and orig:
             name = orig
@@ -539,9 +555,9 @@ def arrange_and_rename(chosen: list) -> list:
             n = counters[label if NUMBER_PER_COUNTRY else ""]
             name = f"{label} #{n}" if RENAME_CONFIGS else (orig or label)
         name += service_tag(orig)
-        if SHOW_LATENCY_MS and 0 < lat < MAX_LATENCY_MS:
-            name += f" · {int(lat)}ms"
-        if 0 < lat <= FAST_MS:
+        if SHOW_LATENCY_MS and 0 < eff < MAX_LATENCY_MS:
+            name += f" · {int(eff)}ms"
+        if 0 < eff <= FAST_MS:
             name = FAST_MARK + " " + name
         out.append(set_name(cfg, name))
     return out
@@ -1353,7 +1369,7 @@ def build_headers(total, paid_alive, paid_total, free_alive, free_total, uncheck
         ui = merge_userinfo(userinfos)
         if ui:
             lines.append("#subscription-userinfo: " + ui)
-    return lines
+    return lines if False else lines
 
 def urls_from_env(var_names) -> list:
     out, seen = [], set()
@@ -1444,7 +1460,6 @@ def main():
             userinfos.append(ui)
     nocheck_keys = {link_key(c) for c in paid_nocheck}
 
-    # открытые источники: метки обезличены, URL нигде не печатается
     open_urls = []
     for u in list(URLS) + [u for _, u in urls_from_env(OPEN_ENV_VARS)]:
         if u not in open_urls:
