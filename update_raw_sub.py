@@ -4,16 +4,19 @@
 
 Как проверяется (для vless / vmess / trojan / ss / hysteria2):
   каждый конфиг поднимается в настоящем ядре Xray как локальный SOCKS-вход,
-  через него идёт HTTP-запрос на generate_204 и скачивается небольшой файл.
-  Так проверяются ключ, UUID, flow, SNI, shortId — всё, что рукопожатие не видит.
+  через него идёт HTTP-запрос. Приоритет — российские сайты (замер участка
+  «сервер -> Россия», ближе к опыту пользователя в РФ), зарубежные — запасные.
+  Дополнительно скачивается небольшой файл (ловит «рукопожатие есть, данных нет»).
 
-Платные (секрет PAID_SUB_URL) ТЕПЕРЬ ТОЖЕ ПРОВЕРЯЮТСЯ и перемешиваются с бесплатными.
-«Бесконечные»/открытые (секрет PAID_SUB_URL_2 + URLS) проверяются как обычно.
+Платные (секрет PAID_SUB_URL) ТОЖЕ ПРОВЕРЯЮТСЯ и перемешиваются с бесплатными.
+«Бесконечные»/открытые (секрет PAID_SUB_URL_2 + URLS) проверяются как бесплатные.
 Панели с HWID-защитой (PAID_SUB_URL_NOCHECK) — как есть, без проверки, в начало.
 
 Шапка подписки (#profile-title, #support-url, #announce и т.д.) пишется прямо
 в subscription.json над ссылками vless://. Быстрые конфиги сверху и помечены ⚡
-(пинг с раннера в США — «вероятно, но не точно», оговорка есть в announce).
+(замер до РФ-сайтов с раннера — «вероятно, но не точно», оговорка есть в announce).
+
+Названия на русском; TG-ники и реклама каналов из названий вычищаются.
 
 Защита от поломок:
   - нет ядра / ядро не стартует / у раннера нет интернета -> подписку НЕ трогаем;
@@ -48,7 +51,7 @@ OUTPUT_FILE = "subscription.json"
 DEAD_FILE = "dead.txt"        # куда сложить отбракованные (для отладки), "" — не писать
 CHECK_ENABLED = True          # включить проверку живости
 MAX_LATENCY_MS = 6000         # отбрасывать слишком медленные
-SORT_BY_LATENCY = True        # быстрые конфиги наверх (время меряется С РАННЕРА, США)
+SORT_BY_LATENCY = True        # быстрые конфиги наверх
 RENAME_CONFIGS = True         # переименовать в «🇫🇷 Франция #1»; False = оставить исходные названия
 NUMBER_PER_COUNTRY = True     # True: номера заново в каждой стране; False: сквозная нумерация
 DEDUP_BY_SERVER = False       # True = не больше одного конфига на host:port
@@ -61,7 +64,7 @@ XRAY_PATH = os.environ.get("XRAY_PATH", "")
 CHUNK_SIZE = 120              # конфигов на один процесс Xray
 PARALLEL_CHUNKS = 3           # сколько процессов Xray одновременно
 STARTUP_TIMEOUT = 20.0
-TUNNEL_TIMEOUT = 8.0
+TUNNEL_TIMEOUT = 6.0          # таймаут одного запроса через туннель, сек
 DOWNLOAD_TIMEOUT = 10.0
 REQUIRE_DOWNLOAD = True
 MIN_DOWNLOAD_BYTES = 40_000
@@ -77,13 +80,30 @@ CONNECT_TIMEOUT = 4.0
 TLS_TIMEOUT = 5.0
 MAX_WORKERS = 120
 
+# Запросы ЧЕРЕЗ туннель: приоритет — российские сайты (замер «сервер -> Россия»),
+# зарубежные — запасные (если РФ-сайт не ответил через этот выход).
 TUNNEL_URLS = [
+    ("https://ya.ru/", 200),
+    ("https://vk.com/", 200),
+    ("https://ok.ru/", 200),
+    ("https://dzen.ru/", 200),
+    ("https://rutube.ru/", 200),
     ("http://cp.cloudflare.com/generate_204", 204),
-    ("https://www.gstatic.com/generate_204", 204),
+    ("http://www.gstatic.com/generate_204", 204),
+    ("http://detectportal.firefox.com/success.txt", 200),
 ]
+# Самопроверка раннера (без VPN): зарубежные адреса, РФ-сайты могут не пускать иностранные IP.
+SELFTEST_URLS = [
+    ("http://cp.cloudflare.com/generate_204", 204),
+    ("http://www.gstatic.com/generate_204", 204),
+    ("http://detectportal.firefox.com/success.txt", 200),
+    ("https://www.google.com/generate_204", 204),
+]
+# Что скачиваем через туннель (>40 КБ, чтобы поймать обрыв после первых пакетов)
 DOWNLOAD_URLS = [
     "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js",
     "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js",
+    "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js",
 ]
 
 URLS = [
@@ -94,8 +114,8 @@ URLS = [
 ]
 
 # --- платные подписки ---
-PAID_ENV_VARS = ("PAID_SUB_URL",)     # секрет 1: платные (ТЕПЕРЬ ПРОВЕРЯЮТСЯ)
-OPEN_ENV_VARS = ("PAID_SUB_URL_2",)   # секрет 2: «бесконечные»/открытые (проверяются как бесплатные)
+PAID_ENV_VARS = ("PAID_SUB_URL",)     # секрет 1: платные (ПРОВЕРЯЮТСЯ)
+OPEN_ENV_VARS = ("PAID_SUB_URL_2",)   # секрет 2: «бесконечные»/бесплатные (как бесплатные)
 PAID_REQUIRED = True
 PAID_DEDUP = True
 
@@ -104,7 +124,7 @@ CHECK_PAID = True             # платные тоже проходят реа�
 PAID_NOCHECK_ENV_VARS = ("PAID_SUB_URL_NOCHECK",)  # панели с HWID: как есть, без проверки
 SHOW_LATENCY_MS = True        # дописывать «· 213ms» к названиям
 KEEP_UNKNOWN_NAMES = True     # непонятные названия («Глушилка» и т.п.) оставлять как есть
-FAST_MS = 450                 # порог «быстрого» по пингу с раннера (США)
+FAST_MS = 450                 # порог «быстрого» (замер до РФ-сайтов с раннера)
 FAST_MARK = "⚡"
 
 # --- шапка подписки ---
@@ -115,27 +135,26 @@ HEADER_UPDATE_INTERVAL_HOURS = 1                    # в ЧАСАХ (Render ка
 HEADER_ANNOUNCE = True                              # строка статистики под названием
 HEADER_USERINFO = True                              # трафик/срок из платных панелей
 
-# --- краткие метки «к чему даёт доступ» (ищутся в исходном названии) ---
+# --- краткие метки «к чему даёт доступ» на русском (ищутся в исходном названии) ---
 SERVICE_TAGS = [
-    (r"chat\s*gpt|чат\s*gpt|чатгпт|\bgpt\b|openai", "🤖GPT"),
-    (r"gemini|гемини|джемини|\bbard\b|бард", "🤖Gemini"),
-    (r"claude|клод|клауд|anthropic", "🤖Claude"),
-    (r"grok|грок", "🤖Grok"),
-    (r"deepseek|дипсик", "🤖DS"),
-    (r"copilot|копайлот", "🤖Copilot"),
-    (r"perplexity|перплексити", "🤖PPLX"),
-    (r"midjourney|миджорни|\bmj\b", "🤖MJ"),
-    (r"\bsora\b|сора", "🤖Sora"),
-    (r"нейро|\bai\b|искусствен", "🤖AI"),
-    (r"youtube|ютуб|\byt\b", "▶️YT"),
-    (r"netflix|нетфликс", "🎬NF"),
-    (r"discord|дискорд", "💬DC"),
-    (r"telegram|телеграм|\bтг\b|\btg\b", "✈️TG"),
-    (r"tiktok|тикток", "🎵TT"),
-    (r"instagram|инстаграм|\binsta\b", "📷IG"),
-    (r"spotify|спотифай", "🎧SP"),
-    (r"игр|gaming|\bgame", "🎮"),
-    (r"торрент|torrent", "🧲"),
+    (r"chat\s*gpt|чат\s*gpt|чатгпт|\bgpt\b|openai", "🤖ГПТ"),
+    (r"gemini|гемини|джемини|\bbard\b|бард", "🤖Джемини"),
+    (r"claude|клод|клауд|anthropic", "🤖Клод"),
+    (r"grok|грок", "🤖Грок"),
+    (r"deepseek|дипсик", "🤖ДипСик"),
+    (r"copilot|копайлот", "🤖Копилот"),
+    (r"perplexity|перплексити", "🤖Перплексити"),
+    (r"midjourney|миджорни|\bmj\b", "🤖Миджорни"),
+    (r"\bsora\b|сора", "🤖Сора"),
+    (r"нейро|\bai\b|искусствен", "🤖Нейро"),
+    (r"youtube|ютуб|\byt\b", "▶️Ютуб"),
+    (r"netflix|нетфликс", "🎬Нетфликс"),
+    (r"discord|дискорд", "💬Дискорд"),
+    (r"tiktok|тикток", "🎵ТикТок"),
+    (r"instagram|инстаграм|\binsta\b", "📷Инста"),
+    (r"spotify|спотифай", "🎧Спотифай"),
+    (r"игр|gaming|\bgame", "🎮Игры"),
+    (r"торрент|torrent", "🧲Торрент"),
 ]
 
 UDP_SCHEMES = {"hysteria", "hysteria2", "hy2", "tuic", "wireguard", "warp"}
@@ -149,6 +168,11 @@ SS_METHODS = {
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SSL_CTX = ssl.create_default_context()
+# TG-ники / ссылки на каналы / «TG: ...» — вычищаем из названий
+_TG_NICK_RE = re.compile(
+    r"(?:https?://)?(?:t\.me|telegram\.me)/[^\s|]+|@[A-Za-z0-9_]{3,}|(?:тг|tg|telegram|телеграм)\s*[:：]\s*[^\s|]+",
+    re.I,
+)
 
 class Unsupported(Exception):
     """Конфиг валиден, но проверить его через Xray нельзя."""
@@ -285,6 +309,12 @@ def get_name(cfg: str) -> str:
     except Exception:
         pass
     return ""
+
+def clean_name(name: str) -> str:
+    """Убирает TG-ники, ссылки на каналы и «TG: ...», лишние разделители."""
+    s = _TG_NICK_RE.sub(" ", name or "")
+    s = re.sub(r"\s{2,}", " ", s)
+    return s.strip(" -–—|·•/:")
 
 # ---------- названия: флаг + страна по-русски + номер ----------
 _COUNTRIES = """
@@ -487,7 +517,7 @@ def code_to_flag(code: str) -> str:
 
 def classify(cfg: str):
     """(группа, ключ сортировки, базовое название).
-    Группы: 0 — страны, 1 — Anycast, 2 — неизвестно, 3 — Россия."""
+    Группы: 0 — страны, 1 — Anycast(общий), 2 — неизвестно, 3 — Россия."""
     name = get_name(cfg)
     low = name.lower()
     codes = []
@@ -496,7 +526,7 @@ def classify(cfg: str):
         if c in COUNTRIES_RU and c not in codes:
             codes.append(c)
     if "anycast" in low or "any-cast" in low:
-        label = "🌐 Anycast" + "".join(" " + code_to_flag(c) for c in codes)
+        label = "🌐 Общий" + "".join(" " + code_to_flag(c) for c in codes)
         return 1, label, label
     if not codes:
         for pattern, c in _EN_FALLBACK:
@@ -524,14 +554,14 @@ def set_name(cfg: str, name: str) -> str:
     return cfg.split("#", 1)[0] + "#" + urllib.parse.quote(name, safe="")
 
 def service_tag(name: str) -> str:
-    """Краткая метка доступа по исходному названию: «· 🤖GPT/▶️YT»."""
+    """Краткая метка доступа на русском по исходному названию: «· 🤖ГПТ/▶️Ютуб»."""
     low = (name or "").lower()
     tags = [t for rx, t in SERVICE_TAGS if re.search(rx, low)]
     return " · " + "/".join(tags[:2]) if tags else ""
 
 def arrange_and_rename(chosen: list) -> list:
-    """chosen: [(задержка, порядок, ссылка)]. Быстрые наверх (пинг с раннера, США).
-    Страна — как у бесплатных; непонятные названия остаются как есть; ⚡ = вероятно быстрый."""
+    """chosen: [(задержка, порядок, ссылка)]. Быстрые наверх.
+    Страна — по-русски; непонятные названия остаются (без TG-ников); ⚡ = вероятно быстрый."""
     rows = []
     for lat, order, cfg in chosen:
         group, sort_name, label = classify(cfg)
@@ -545,9 +575,9 @@ def arrange_and_rename(chosen: list) -> list:
     rows.sort(key=lambda r: r[:3])
     counters, out = Counter(), []
     for bucket, _, order, group, label, cfg, lat in rows:
-        orig = get_name(cfg)
-        if group == 2 and KEEP_UNKNOWN_NAMES and orig.strip():
-            name = orig.strip()             # «Глушилка» и прочие непонятные — как есть
+        orig = clean_name(get_name(cfg))
+        if group == 2 and KEEP_UNKNOWN_NAMES and orig:
+            name = orig                     # «Глушилка» и прочие непонятные — как есть (чищенные)
         else:
             counters[label if NUMBER_PER_COUNTRY else ""] += 1
             n = counters[label if NUMBER_PER_COUNTRY else ""]
@@ -1193,36 +1223,52 @@ def verify_with_core(items: list, core: str, deadline: float) -> dict:
     return results
 
 def selftest(core: str):
-    inst = CoreInstance(core)
-    try:
-        if not inst.start([{"protocol": "freedom", "settings": {}}]):
-            return False, f"ядро не стартует: {inst.error}", False
-        port = inst.ports[0]
-        errs, tunnel_ok = [], False
-        for url, want in TUNNEL_URLS:
-            try:
-                status, _ = http_get_via_socks(port, url, TUNNEL_TIMEOUT)
-                if status == want:
-                    tunnel_ok = True
-                    break
-                errs.append(f"{url}: код {status}")
-            except Exception as e:
-                errs.append(f"{url}: {short_err(e)}")
-        if not tunnel_ok:
-            return False, "у раннера нет доступа к тестовым адресам: " + "; ".join(errs), False
-        download_ok = not REQUIRE_DOWNLOAD
-        if REQUIRE_DOWNLOAD:
-            for url in DOWNLOAD_URLS:
+    """Контроль без VPN: ядро стартует и через freedom есть интернет.
+    Несколько адресов + 3 попытки — редкий сетевой сбой раннера не останавливает обновление."""
+    last_msg = ""
+    for attempt in range(1, 4):
+        inst = CoreInstance(core)
+        try:
+            if not inst.start([{"protocol": "freedom", "settings": {}}]):
+                last_msg = f"ядро не стартует: {inst.error}"
+                time.sleep(3 * attempt)
+                continue
+            port = inst.ports[0]
+            errs, tunnel_ok = [], False
+            for url, want in SELFTEST_URLS:
                 try:
-                    status, n = http_get_via_socks(port, url, DOWNLOAD_TIMEOUT, stop_after=MIN_DOWNLOAD_BYTES)
-                    if status == 200 and n >= MIN_DOWNLOAD_BYTES:
-                        download_ok = True
+                    status, _ = http_get_via_socks(port, url, TUNNEL_TIMEOUT)
+                    if status == want:
+                        tunnel_ok = True
                         break
+                    errs.append(f"{url}: код {status}")
+                except Exception as e:
+                    errs.append(f"{url}: {short_err(e)}")
+            if not tunnel_ok:
+                direct = False
+                try:
+                    with urllib.request.urlopen(SELFTEST_URLS[0][0], timeout=8) as r:
+                        direct = r.status == 204
                 except Exception:
                     pass
-        return True, "ok", download_ok
-    finally:
-        inst.close()
+                last_msg = ("у раннера нет интернета даже напрямую: " if not direct
+                            else "ядро не пропускает трафик наружу: ") + "; ".join(errs)
+                time.sleep(3 * attempt)
+                continue
+            download_ok = not REQUIRE_DOWNLOAD
+            if REQUIRE_DOWNLOAD:
+                for url in DOWNLOAD_URLS:
+                    try:
+                        status, n = http_get_via_socks(port, url, DOWNLOAD_TIMEOUT, stop_after=MIN_DOWNLOAD_BYTES)
+                        if status == 200 and n >= MIN_DOWNLOAD_BYTES:
+                            download_ok = True
+                            break
+                    except Exception:
+                        pass
+            return True, "ok", download_ok
+        finally:
+            inst.close()
+    return False, last_msg, False
 
 # ---------- запасная проверка (TCP + TLS) ----------
 def check_alive(info: dict):
@@ -1350,7 +1396,7 @@ def build_headers(total, paid_alive, paid_total, free_alive, free_total, uncheck
         if unchecked:
             parts.append(f"❔ без проверки: {unchecked}")
         parts.append("🕒 " + msk.strftime("%d.%m %H:%M МСК"))
-        parts.append("⚡ — быстрый (вероятно, но не точно: пинг из США)")
+        parts.append("⚡ — быстрый (вероятно, но не точно: замер до РФ-сайтов с раннера)")
         lines.append("#announce: " + _b64s(" | ".join(parts)))
     if HEADER_USERINFO:
         ui = merge_userinfo(userinfos)
