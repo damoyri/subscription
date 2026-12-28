@@ -71,8 +71,6 @@ MIN_DOWNLOAD_BYTES = 40_000
 RETRY_FAILED = True
 TIME_BUDGET_SEC = int(os.environ.get("TIME_BUDGET_SEC", 16 * 60))
 MAX_TO_CHECK = 6000
-MIN_WORKING = 10
-MAX_REJECT_SHARE = 0.5
 ALLOW_PRIVATE_HOSTS = False
 
 # --- старая проверка (запасная) ---
@@ -80,17 +78,14 @@ CONNECT_TIMEOUT = 4.0
 TLS_TIMEOUT = 5.0
 MAX_WORKERS = 120
 
-# Запросы ЧЕРЕЗ туннель: приоритет — российские сайты (замер «сервер -> Россия»),
-# зарубежные — запасные (если РФ-сайт не ответил через этот выход).
+# Запросы ЧЕРЕЗ туннель: пустые 204-эндпоинты (страницы не грузятся),
+# меряют участок «сервер -> зарубеж» — релевантно для доступа к заблокированным сайтам.
 TUNNEL_URLS = [
-    ("https://ya.ru/", 200),
-    ("https://vk.com/", 200),
-    ("https://ok.ru/", 200),
-    ("https://dzen.ru/", 200),
-    ("https://rutube.ru/", 200),
     ("http://cp.cloudflare.com/generate_204", 204),
     ("http://www.gstatic.com/generate_204", 204),
+    ("http://connectivitycheck.gstatic.com/generate_204", 204),
     ("http://detectportal.firefox.com/success.txt", 200),
+    ("https://www.google.com/generate_204", 204),
 ]
 # Самопроверка раннера (без VPN): зарубежные адреса, РФ-сайты могут не пускать иностранные IP.
 SELFTEST_URLS = [
@@ -106,12 +101,7 @@ DOWNLOAD_URLS = [
     "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js",
 ]
 
-URLS = [
-    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-all.txt",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-SNI-RU-all.txt",
-    "https://raw.githubusercontent.com/zieng2/wl/refs/heads/main/vless_universal.txt",
-    "https://etoneya.su/whitelist",
-]
+URLS = []
 
 # --- платные подписки ---
 PAID_ENV_VARS = ("PAID_SUB_URL",)     # секрет 1: платные (ПРОВЕРЯЮТСЯ)
