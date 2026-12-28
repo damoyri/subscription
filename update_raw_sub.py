@@ -1375,7 +1375,7 @@ def fetch_paid():
     if not sources:
         log("💎 Платные источники не заданы (секрет PAID_SUB_URL пуст)")
         return [], [], []
-    out, seen, stats, userinfos = [], [], [], []
+    out, seen, stats, userinfos = [], set(), [], []
     for n, (var, url) in enumerate(sources, 1):
         label = f"💎 платный #{n}"
         log(f"💎 Скачиваем платный источник: {label}")
