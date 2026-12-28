@@ -986,16 +986,23 @@ class CoreInstance:
             self.ports = acquire_ports(len(outbounds))
         except Exception:
             return False
-        inbounds, rules = [], []
+        inbounds, rules, tagged = [], [], []
         for i, port in enumerate(self.ports):
             inbounds.append({"tag": f"in-{i}", "listen": "127.0.0.1", "port": port,
                              "protocol": "socks", "settings": {"udp": True, "auth": "noauth"}})
             rules.append({"type": "field", "inboundTag": [f"in-{i}"], "outboundTag": f"out-{i}"})
+        # ВАЖНО: собираем НОВЫЙ список с тегами и кладём в конфиг именно его
         for i, ob in enumerate(outbounds):
             ob = dict(ob)
             ob["tag"] = f"out-{i}"
+            tagged.append(ob)
+        # самопроверка конфига: каждое правило должно ссылаться на существующий outbound
+        have = {o["tag"] for o in tagged}
+        want = {r["outboundTag"] for r in rules}
+        if not want.issubset(have):
+            return False
         cfg = {"log": {"loglevel": "warning"}, "inbounds": inbounds,
-               "outbounds": outbounds, "routing": {"domainStrategy": "AsIs", "rules": rules}}
+               "outbounds": tagged, "routing": {"domainStrategy": "AsIs", "rules": rules}}
         path = os.path.join(self.dir, "config.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
