@@ -1,28 +1,11 @@
 #!/usr/bin/env python3
 """
-Сбор VPN-конфигов из нескольких источников + проверка, что конфиг РЕАЛЬНО работает.
-
-Как проверяется (для vless / vmess / trojan / ss / hysteria2):
-  каждый конфиг поднимается в настоящем ядре Xray как локальный SOCKS-вход,
-  через него идёт HTTP-запрос. Приоритет — российские сайты (замер участка
-  «сервер -> Россия», ближе к опыту пользователя в РФ), зарубежные — запасные.
-  Дополнительно скачивается небольшой файл (ловит «рукопожатие есть, данных нет»).
-
-Платные (секрет PAID_SUB_URL) ТОЖЕ ПРОВЕРЯЮТСЯ и перемешиваются с бесплатными.
-«Бесконечные»/открытые (секрет PAID_SUB_URL_2 + URLS) проверяются как бесплатные.
-Панели с HWID-защитой (PAID_SUB_URL_NOCHECK) — как есть, без проверки, в начало.
-
-Шапка подписки (#profile-title, #support-url, #announce и т.д.) пишется прямо
-в subscription.json над ссылками vless://. Быстрые конфиги сверху и помечены ⚡
-(замер до РФ-сайтов с раннера — «вероятно, но не точно», оговорка есть в announce).
-
-Названия на русском; TG-ники и реклама каналов из названий вычищаются.
-
-Защита от поломок:
-  - нет ядра / ядро не стартует / у раннера нет интернета -> подписку НЕ трогаем;
-  - рабочих меньше MIN_WORKING или ядро массово отвергает конфиги -> не трогаем;
-  - платные ссылки заданы, но ничего не скачалось -> не трогаем;
-  - общий лимит времени TIME_BUDGET_SEC, все процессы ядра гарантированно убиваются.
+Сбор VPN-конфигов из секретов + реальная проверка через Xray.
+Источники: PAID_SUB_URL (платные, проверяются), PAID_SUB_URL_2 (бесплатные/«бесконечные»).
+В коде и в логах НЕТ ссылок на подписки (метки обезличены), dead.txt отключён (токены).
+Шапка (#profile-title, #support-url, #announce) пишется в subscription.json над vless://.
+Быстрые сверху, ⚡ = вероятно быстрый (замер с раннера в США).
+Защиты: нет ядра/интернета/рабочих < MIN_WORKING -> подписку не трогаем.
 """
 import atexit
 import base64
@@ -46,40 +29,39 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ================= НАСТРОЙКИ =================
-MAX_CONFIGS = 1000            # сколько конфигов оставить в итоге
+MAX_CONFIGS = 1000
 OUTPUT_FILE = "subscription.json"
-DEAD_FILE = "dead.txt"        # куда сложить отбракованные (для отладки), "" — не писать
-CHECK_ENABLED = True          # включить проверку живости
-MAX_LATENCY_MS = 6000         # отбрасывать слишком медленные
-SORT_BY_LATENCY = True        # быстрые конфиги наверх
-RENAME_CONFIGS = True         # переименовать в «🇫🇷 Франция #1»; False = оставить исходные названия
-NUMBER_PER_COUNTRY = True     # True: номера заново в каждой стране; False: сквозная нумерация
-DEDUP_BY_SERVER = False       # True = не больше одного конфига на host:port
-CHECK_HYSTERIA2 = True        # hysteria2/hy2 проверять реальным трафиком (QUIC)
-KEEP_UDP_PROTOCOLS = True     # то, что проверить нечем (tuic, wireguard): оставлять как есть
-FALLBACK_LEGACY_CHECK = True  # то, что Xray не умеет, проверять по TCP+TLS (иначе — выбрасывать)
+DEAD_FILE = ""                # НЕ пишем dead.txt: в нём токены платных, репо публичный
+CHECK_ENABLED = True
+MAX_LATENCY_MS = 6000
+SORT_BY_LATENCY = True
+RENAME_CONFIGS = True
+NUMBER_PER_COUNTRY = True
+DEDUP_BY_SERVER = False
+CHECK_HYSTERIA2 = True
+KEEP_UDP_PROTOCOLS = True
+FALLBACK_LEGACY_CHECK = True
 
-# --- реальная проверка через Xray ---
 XRAY_PATH = os.environ.get("XRAY_PATH", "")
-CHUNK_SIZE = 120              # конфигов на один процесс Xray
-PARALLEL_CHUNKS = 3           # сколько процессов Xray одновременно
+CHUNK_SIZE = 120
+PARALLEL_CHUNKS = 3
 STARTUP_TIMEOUT = 20.0
-TUNNEL_TIMEOUT = 6.0          # таймаут одного запроса через туннель, сек
+TUNNEL_TIMEOUT = 6.0
 DOWNLOAD_TIMEOUT = 10.0
 REQUIRE_DOWNLOAD = True
 MIN_DOWNLOAD_BYTES = 40_000
 RETRY_FAILED = True
 TIME_BUDGET_SEC = int(os.environ.get("TIME_BUDGET_SEC", 16 * 60))
 MAX_TO_CHECK = 6000
+MIN_WORKING = 10
+MAX_REJECT_SHARE = 0.5        # <- ВАЖНО: эта строка обязана быть (из-за её потери был NameError)
 ALLOW_PRIVATE_HOSTS = False
 
-# --- старая проверка (запасная) ---
 CONNECT_TIMEOUT = 4.0
 TLS_TIMEOUT = 5.0
 MAX_WORKERS = 120
 
-# Запросы ЧЕРЕЗ туннель: пустые 204-эндпоинты (страницы не грузятся),
-# меряют участок «сервер -> зарубеж» — релевантно для доступа к заблокированным сайтам.
+# Запросы ЧЕРЕЗ туннель: пустые 204-эндпоинты, меряют «сервер -> зарубеж».
 TUNNEL_URLS = [
     ("http://cp.cloudflare.com/generate_204", 204),
     ("http://www.gstatic.com/generate_204", 204),
@@ -87,45 +69,41 @@ TUNNEL_URLS = [
     ("http://detectportal.firefox.com/success.txt", 200),
     ("https://www.google.com/generate_204", 204),
 ]
-# Самопроверка раннера (без VPN): зарубежные адреса, РФ-сайты могут не пускать иностранные IP.
+# Самопроверка раннера (без VPN): зарубежные адреса.
 SELFTEST_URLS = [
     ("http://cp.cloudflare.com/generate_204", 204),
     ("http://www.gstatic.com/generate_204", 204),
     ("http://detectportal.firefox.com/success.txt", 200),
     ("https://www.google.com/generate_204", 204),
 ]
-# Что скачиваем через туннель (>40 КБ, чтобы поймать обрыв после первых пакетов)
 DOWNLOAD_URLS = [
     "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js",
     "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js",
     "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js",
 ]
 
+# В коде ссылок на подписки НЕТ — всё из секретов.
 URLS = []
 
-# --- платные подписки ---
-PAID_ENV_VARS = ("PAID_SUB_URL",)     # секрет 1: платные (ПРОВЕРЯЮТСЯ)
-OPEN_ENV_VARS = ("PAID_SUB_URL_2",)   # секрет 2: «бесконечные»/бесплатные (как бесплатные)
+PAID_ENV_VARS = ("PAID_SUB_URL",)      # секрет 1: платные (ПРОВЕРЯЮТСЯ)
+OPEN_ENV_VARS = ("PAID_SUB_URL_2",)    # секрет 2: бесплатные/«бесконечные»
 PAID_REQUIRED = True
 PAID_DEDUP = True
 
-# --- платные теперь проверяются ---
-CHECK_PAID = True             # платные тоже проходят реальную проверку, мёртвые удаляются
-PAID_NOCHECK_ENV_VARS = ("PAID_SUB_URL_NOCHECK",)  # панели с HWID: как есть, без проверки
-SHOW_LATENCY_MS = True        # дописывать «· 213ms» к названиям
-KEEP_UNKNOWN_NAMES = True     # непонятные названия («Глушилка» и т.п.) оставлять как есть
-FAST_MS = 450                 # порог «быстрого» (замер до РФ-сайтов с раннера)
+CHECK_PAID = True
+PAID_NOCHECK_ENV_VARS = ("PAID_SUB_URL_NOCHECK",)
+SHOW_LATENCY_MS = True
+KEEP_UNKNOWN_NAMES = True
+FAST_MS = 450
 FAST_MARK = "⚡"
 
-# --- шапка подписки ---
-HEADER_TITLE = "🦡 Барсук"                          # имя + число конфигов
+HEADER_TITLE = "🦡 Барсук"
 HEADER_SUPPORT_URL = "https://t.me/dufu_w"
 HEADER_WEB_PAGE_URL = "https://github.com/damoyri/subscription"
-HEADER_UPDATE_INTERVAL_HOURS = 1                    # в ЧАСАХ (Render каждый час)
-HEADER_ANNOUNCE = True                              # строка статистики под названием
-HEADER_USERINFO = True                              # трафик/срок из платных панелей
+HEADER_UPDATE_INTERVAL_HOURS = 1
+HEADER_ANNOUNCE = True
+HEADER_USERINFO = True
 
-# --- краткие метки «к чему даёт доступ» на русском (ищутся в исходном названии) ---
 SERVICE_TAGS = [
     (r"chat\s*gpt|чат\s*gpt|чатгпт|\bgpt\b|openai", "🤖ГПТ"),
     (r"gemini|гемини|джемини|\bbard\b|бард", "🤖Джемини"),
@@ -158,17 +136,16 @@ SS_METHODS = {
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SSL_CTX = ssl.create_default_context()
-# TG-ники / ссылки на каналы / «TG: ...» — вычищаем из названий
 _TG_NICK_RE = re.compile(
     r"(?:https?://)?(?:t\.me|telegram\.me)/[^\s|]+|@[A-Za-z0-9_]{3,}|(?:тг|tg|telegram|телеграм)\s*[:：]\s*[^\s|]+",
     re.I,
 )
 
 class Unsupported(Exception):
-    """Конфиг валиден, но проверить его через Xray нельзя."""
+    pass
 
 class Invalid(Exception):
-    """Конфиг заведомо негоден (битый uuid, ключ, порт и т.п.)."""
+    pass
 
 def log(msg=""):
     print(msg, flush=True)
@@ -176,7 +153,6 @@ def log(msg=""):
 def warn(msg):
     print(f"::warning::{msg}", flush=True)
 
-# ---------- загрузка ----------
 def is_valid_config(line: str) -> bool:
     line = line.strip()
     if not line or line.startswith("#") or len(line) > 8000:
@@ -200,9 +176,7 @@ FETCH_UAS = [
 ]
 
 def fetch_url(url: str, label: str = "", meta=None) -> list:
-    """Скачивает источник. Если панель капризничает — пробует разные User-Agent.
-    В meta (если передан) кладёт заголовки ответа (subscription-userinfo и т.п.)."""
-    shown = label or url
+    shown = label or "источник"
     for ua in FETCH_UAS:
         content, headers = None, {}
         for attempt in range(1, 3):
@@ -237,7 +211,6 @@ def fetch_url(url: str, label: str = "", meta=None) -> list:
             return lines
     return []
 
-# ---------- парсинг (для запасной проверки/сортировки) ----------
 def b64decode(data: str) -> bytes:
     data = data.strip().replace("-", "+").replace("_", "/")
     data += "=" * (-len(data) % 4)
@@ -301,12 +274,10 @@ def get_name(cfg: str) -> str:
     return ""
 
 def clean_name(name: str) -> str:
-    """Убирает TG-ники, ссылки на каналы и «TG: ...», лишние разделители."""
     s = _TG_NICK_RE.sub(" ", name or "")
     s = re.sub(r"\s{2,}", " ", s)
     return s.strip(" -–—|·•/:")
 
-# ---------- названия: флаг + страна по-русски + номер ----------
 _COUNTRIES = """
 AD Андорра
 AE ОАЭ
@@ -506,8 +477,6 @@ def code_to_flag(code: str) -> str:
     return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code)
 
 def classify(cfg: str):
-    """(группа, ключ сортировки, базовое название).
-    Группы: 0 — страны, 1 — Anycast(общий), 2 — неизвестно, 3 — Россия."""
     name = get_name(cfg)
     low = name.lower()
     codes = []
@@ -544,30 +513,27 @@ def set_name(cfg: str, name: str) -> str:
     return cfg.split("#", 1)[0] + "#" + urllib.parse.quote(name, safe="")
 
 def service_tag(name: str) -> str:
-    """Краткая метка доступа на русском по исходному названию: «· 🤖ГПТ/▶️Ютуб»."""
     low = (name or "").lower()
     tags = [t for rx, t in SERVICE_TAGS if re.search(rx, low)]
     return " · " + "/".join(tags[:2]) if tags else ""
 
 def arrange_and_rename(chosen: list) -> list:
-    """chosen: [(задержка, порядок, ссылка)]. Быстрые наверх.
-    Страна — по-русски; непонятные названия остаются (без TG-ников); ⚡ = вероятно быстрый."""
     rows = []
     for lat, order, cfg in chosen:
         group, sort_name, label = classify(cfg)
         if 0 < lat < MAX_LATENCY_MS:
-            bucket = 0                      # подтверждены реальным трафиком
+            bucket = 0
         elif lat == float("inf"):
-            bucket = 2                      # UDP без проверки — в самый конец
+            bucket = 2
         else:
-            bucket = 1                      # только TCP+TLS / без проверки — после быстрых
+            bucket = 1
         rows.append((bucket, lat if SORT_BY_LATENCY else 0, order, group, label, cfg, lat))
     rows.sort(key=lambda r: r[:3])
     counters, out = Counter(), []
     for bucket, _, order, group, label, cfg, lat in rows:
         orig = clean_name(get_name(cfg))
         if group == 2 and KEEP_UNKNOWN_NAMES and orig:
-            name = orig                     # «Глушилка» и прочие непонятные — как есть (чищенные)
+            name = orig
         else:
             counters[label if NUMBER_PER_COUNTRY else ""] += 1
             n = counters[label if NUMBER_PER_COUNTRY else ""]
@@ -580,7 +546,6 @@ def arrange_and_rename(chosen: list) -> list:
         out.append(set_name(cfg, name))
     return out
 
-# ---------- конвертер ссылка -> outbound Xray ----------
 def flat_params(query: str) -> dict:
     return {k.lower(): v[0] for k, v in urllib.parse.parse_qs(query).items() if v and v[0] != ""}
 
@@ -887,7 +852,6 @@ def to_outbound(line: str) -> dict:
         return _hysteria2(line)
     raise Unsupported(f"протокол {scheme}")
 
-# ---------- пул портов и процессы ядра ----------
 _PORT_LOCK = threading.Lock()
 _USED_PORTS = set()
 _CORES_LOCK = threading.Lock()
@@ -962,7 +926,6 @@ def find_core() -> str:
     return ""
 
 class CoreInstance:
-    """Один процесс Xray с N SOCKS-входами, каждый смотрит в свой outbound."""
     def __init__(self, core: str):
         self.core = core
         self.proc = None
@@ -981,12 +944,10 @@ class CoreInstance:
             inbounds.append({"tag": f"in-{i}", "listen": "127.0.0.1", "port": port,
                              "protocol": "socks", "settings": {"udp": True, "auth": "noauth"}})
             rules.append({"type": "field", "inboundTag": [f"in-{i}"], "outboundTag": f"out-{i}"})
-        # ВАЖНО: собираем НОВЫЙ список с тегами и кладём в конфиг именно его
         for i, ob in enumerate(outbounds):
             ob = dict(ob)
             ob["tag"] = f"out-{i}"
             tagged.append(ob)
-        # самопроверка конфига: каждое правило должно ссылаться на существующий outbound
         have = {o["tag"] for o in tagged}
         want = {r["outboundTag"] for r in rules}
         if not want.issubset(have):
@@ -1035,7 +996,6 @@ class CoreInstance:
         if self.dir:
             shutil.rmtree(self.dir, ignore_errors=True)
 
-# ---------- HTTP через SOCKS5 (без сторонних библиотек) ----------
 def _recv_exact(s, n):
     buf = b""
     while len(buf) < n:
@@ -1155,7 +1115,6 @@ def check_via_port(port: int, deadline: float):
         return False, latency, f"загрузка: {last}"
     return True, latency, "ok"
 
-# ---------- пакетная проверка ----------
 def run_chunk(chunk: list, core: str, deadline: float) -> dict:
     if time.monotonic() > deadline:
         return {i: (False, None, "лимит времени") for i, _, _ in chunk}
@@ -1220,8 +1179,6 @@ def verify_with_core(items: list, core: str, deadline: float) -> dict:
     return results
 
 def selftest(core: str):
-    """Контроль без VPN: ядро стартует и через freedom есть интернет.
-    Несколько адресов + 3 попытки — редкий сетевой сбой раннера не останавливает обновление."""
     last_msg = ""
     for attempt in range(1, 4):
         inst = CoreInstance(core)
@@ -1267,7 +1224,6 @@ def selftest(core: str):
             inst.close()
     return False, last_msg, False
 
-# ---------- запасная проверка (TCP + TLS) ----------
 def check_alive(info: dict):
     host, port = info["host"], info["port"]
     start = time.perf_counter()
@@ -1311,7 +1267,6 @@ def legacy_check_many(items: list) -> dict:
                 out[futs[fut]] = None
     return out
 
-# ---------- вывод ----------
 def write_summary(lines):
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
@@ -1346,7 +1301,6 @@ def link_key(cfg: str) -> str:
         pass
     return base
 
-# ---------- шапка подписки ----------
 def _b64s(text: str) -> str:
     return "base64:" + base64.b64encode(text.encode("utf-8")).decode()
 
@@ -1393,7 +1347,7 @@ def build_headers(total, paid_alive, paid_total, free_alive, free_total, uncheck
         if unchecked:
             parts.append(f"❔ без проверки: {unchecked}")
         parts.append("🕒 " + msk.strftime("%d.%m %H:%M МСК"))
-        parts.append("⚡ — быстрый (вероятно, но не точно: замер до РФ-сайтов с раннера)")
+        parts.append("⚡ — быстрый (вероятно, но не точно: замер с раннера в США)")
         lines.append("#announce: " + _b64s(" | ".join(parts)))
     if HEADER_USERINFO:
         ui = merge_userinfo(userinfos)
@@ -1401,7 +1355,6 @@ def build_headers(total, paid_alive, paid_total, free_alive, free_total, uncheck
             lines.append("#subscription-userinfo: " + ui)
     return lines
 
-# ---------- источники из env ----------
 def urls_from_env(var_names) -> list:
     out, seen = [], set()
     for var in var_names:
@@ -1412,8 +1365,6 @@ def urls_from_env(var_names) -> list:
     return out
 
 def fetch_paid():
-    """Скачивает платные подписки. Возвращает (ссылки, статистика по источникам, userinfo-строки).
-    Сами URL в лог не печатаем — в них токен."""
     sources = urls_from_env(PAID_ENV_VARS)
     if not sources:
         log("💎 Платные источники не заданы (секрет PAID_SUB_URL пуст)")
@@ -1460,7 +1411,6 @@ def main():
 
     t_start = time.monotonic()
 
-    # 1. уже имеющиеся конфиги (строки шапки с # отбрасываются сами)
     existing = []
     if os.path.exists(OUTPUT_FILE):
         try:
@@ -1470,14 +1420,12 @@ def main():
         except Exception as e:
             print(f"⚠️ Ошибка чтения {OUTPUT_FILE}: {e}", file=sys.stderr)
 
-    # 1.5 платные подписки
     paid, paid_stats, userinfos = fetch_paid()
     if PAID_REQUIRED and urls_from_env(PAID_ENV_VARS) and not paid:
         warn("Платные источники заданы, но ни один не отдал конфиги — подписку не трогаем")
         return 0
     paid_keys = {link_key(c) for c in paid}
 
-    # панели, которые не отдают конфиги скрипту (HWID и т.п.): как есть, без проверки, в начало
     paid_nocheck, seen_nc = [], set(paid_keys)
     for n, (var, url) in enumerate(urls_from_env(PAID_NOCHECK_ENV_VARS), 1):
         label = f"💎 без проверки #{n}"
@@ -1496,24 +1444,22 @@ def main():
             userinfos.append(ui)
     nocheck_keys = {link_key(c) for c in paid_nocheck}
 
-    # 2. открытые/«бесконечные» источники + статистика по каждому
+    # открытые источники: метки обезличены, URL нигде не печатается
     open_urls = []
     for u in list(URLS) + [u for _, u in urls_from_env(OPEN_ENV_VARS)]:
         if u not in open_urls:
             open_urls.append(u)
     downloaded, open_stats = [], []
-    for url in open_urls:
-        log(f"📥 Скачиваем: {url}")
-        fetched = fetch_url(url)
+    for i, url in enumerate(open_urls, 1):
+        label = f"🆓 открытый #{i}"
+        log(f"📥 Скачиваем: {label}")
+        fetched = fetch_url(url, label=label)
         log(f"   Найдено {len(fetched)} конфигов")
-        u = urllib.parse.urlsplit(url)
-        label = "🆓 " + u.netloc + "/" + u.path.rsplit("/", 1)[-1][:28]
         open_stats.append({"label": label, "total": len(fetched), "keys": {link_key(c) for c in fetched}})
         downloaded.extend(fetched)
     if not downloaded:
         warn("Ни один открытый источник не отдал конфиги — проверяем только то, что уже в подписке")
 
-    # 3. платные первыми (побеждают в дедупе), затем свежие открытые, затем старые из файла
     combined, seen, seen_servers = [], set(nocheck_keys), set()
     for cfg in paid + downloaded + existing:
         k = link_key(cfg)
@@ -1537,7 +1483,6 @@ def main():
         warn("Конфигов нет — файл не трогаем")
         return 0
 
-    # 4. проверка
     if not CHECK_ENABLED:
         public = [c for c in combined if link_key(c) not in paid_keys]
         public = public[:max(0, MAX_CONFIGS - len(paid) - len(paid_nocheck))]
@@ -1573,7 +1518,7 @@ def main():
             dead.append((cfg, f"udp-протокол, проверка невозможна: {why}"))
 
     xray_items, legacy_items, udp_items, dead = [], [], [], []
-    paid_unchecked = []  # платные при CHECK_PAID=False
+    paid_unchecked = []
     for idx, cfg in enumerate(combined):
         scheme = cfg.split("://", 1)[0].lower()
         is_udp = scheme in UDP_SCHEMES
@@ -1600,7 +1545,7 @@ def main():
     log(f"🗂 К реальной проверке: {len(xray_items)} (hysteria2: {len(hy_items)}) | "
         f"по TCP+TLS: {len(legacy_items)} | UDP без проверки: {len(udp_items)} | сразу отброшено: {len(dead)}")
 
-    alive = []   # (latency, order, cfg)
+    alive = []
     rejected = 0
     if xray_items:
         results = verify_with_core(xray_items, core, deadline)
@@ -1614,7 +1559,6 @@ def main():
                     rejected += 1
     real_alive = len(alive)
 
-    # страховка: если не прошёл НИ ОДИН hysteria2 — скорее всего UDP с раннера не ходит
     if hy_items:
         hy_cfgs = {it[1] for it in hy_items}
         hy_alive = sum(1 for a in alive if a[2] in hy_cfgs)
@@ -1648,7 +1592,6 @@ def main():
     if lats:
         log(f"⚡ Лучшее время запроса: {int(lats[0])} мс | медиана: {int(lats[len(lats) // 2])} мс")
 
-    # статистика по источникам: сразу видно, дохнут ли платные
     alive_keys = {link_key(c) for _, _, c in alive} | {link_key(c) for _, c in udp_items}
     all_stats = paid_stats + open_stats
     log("\n📈 По источникам (живых/всего):")
@@ -1682,18 +1625,16 @@ def main():
     summary += [f"| {r} | {n} |" for r, n in reasons.most_common()]
     write_summary(summary)
 
-    # 5. защита от «обнуления» подписки
     if time.monotonic() > deadline:
         warn(f"Лимит времени {TIME_BUDGET_SEC} с исчерпан — часть конфигов не проверена")
     if xray_items and rejected / len(xray_items) > MAX_REJECT_SHARE and len(xray_items) >= 20:
         warn(f"Ядро отвергло {rejected} из {len(xray_items)} конфигов — вероятно, изменился формат "
-             "настроек Xray. Подписку не трогаем, см. dead.txt")
+             "настроек Xray. Подписку не трогаем")
         return 0
     if len(alive) + len(paid_nocheck) < MIN_WORKING:
         warn(f"Рабочих всего {len(alive)} (< {MIN_WORKING}) — похоже на сбой проверки. Подписку не трогаем")
         return 0
 
-    # 6. сборка: все вместе, быстрые наверх; платные не выделены (только в статистике)
     alive.sort(key=lambda x: x[0])
     rows = alive + [(float("inf"), idx, cfg) for idx, cfg in udp_items]
     chosen = rows[:max(0, MAX_CONFIGS - len(paid_nocheck))]
