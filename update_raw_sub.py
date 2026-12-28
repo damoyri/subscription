@@ -2,24 +2,23 @@
 """
 Сбор VPN-конфигов из нескольких источников + проверка, что конфиг РЕАЛЬНО работает.
 
-Как проверяется (для vless / vmess / trojan / ss):
+Как проверяется (для vless / vmess / trojan / ss / hysteria2):
   каждый конфиг поднимается в настоящем ядре Xray как локальный SOCKS-вход,
   через него идёт HTTP-запрос на generate_204 и скачивается небольшой файл.
   Так проверяются ключ, UUID, flow, SNI, shortId — всё, что рукопожатие не видит.
-  Пинг вторичен: это время реального запроса через туннель.
 
-Что не умеет проверить Xray (hysteria2/tuic/wireguard, allowInsecure, плагины ss и т.п.):
-  UDP-протоколы остаются как есть, остальное проходит старую проверку TCP + TLS.
+Платные (секрет PAID_SUB_URL) ТЕПЕРЬ ТОЖЕ ПРОВЕРЯЮТСЯ и перемешиваются с бесплатными.
+«Бесконечные»/открытые (секрет PAID_SUB_URL_2 + URLS) проверяются как обычно.
+Панели с HWID-защитой (PAID_SUB_URL_NOCHECK) — как есть, без проверки, в начало.
 
-Платная подписка (секрет PAID_SUB_URL):
-  скачивается как есть, НЕ проверяется, НЕ переименовывается, всегда в самом начале.
-  Открытые источники (URLS в коде + секрет PAID_SUB_URL_2) проверяются как обычно.
-  Дубли убираются везде: платный > свежий открытый > старый из файла.
+Шапка подписки (#profile-title, #support-url, #announce и т.д.) пишется прямо
+в subscription.json над ссылками vless://. Быстрые конфиги сверху и помечены ⚡
+(пинг с раннера в США — «вероятно, но не точно», оговорка есть в announce).
 
 Защита от поломок:
-  - нет ядра / ядро не стартует / у раннера нет интернета -> подписку НЕ трогаем, выходим с кодом 0;
-  - рабочих меньше MIN_WORKING или ядро массово отвергает конфиги -> подписку не трогаем;
-  - платные ссылки заданы, но ничего не скачалось -> подписку не трогаем;
+  - нет ядра / ядро не стартует / у раннера нет интернета -> подписку НЕ трогаем;
+  - рабочих меньше MIN_WORKING или ядро массово отвергает конфиги -> не трогаем;
+  - платные ссылки заданы, но ничего не скачалось -> не трогаем;
   - общий лимит времени TIME_BUDGET_SEC, все процессы ядра гарантированно убиваются.
 """
 import atexit
@@ -44,46 +43,44 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ================= НАСТРОЙКИ =================
-MAX_CONFIGS = 1000            # сколько конфигов оставить в итоге (платные всегда целиком + открытые на остаток)
+MAX_CONFIGS = 1000            # сколько конфигов оставить в итоге
 OUTPUT_FILE = "subscription.json"
 DEAD_FILE = "dead.txt"        # куда сложить отбракованные (для отладки), "" — не писать
 CHECK_ENABLED = True          # включить проверку живости
-MAX_LATENCY_MS = 6000         # отбрасывать слишком медленные (время реального запроса через туннель)
-SORT_BY_LATENCY = True        # быстрые конфиги наверх (внутри страны); время меряется С РАННЕРА GitHub
+MAX_LATENCY_MS = 6000         # отбрасывать слишком медленные
+SORT_BY_LATENCY = True        # быстрые конфиги наверх (время меряется С РАННЕРА, США)
 RENAME_CONFIGS = True         # переименовать в «🇫🇷 Франция #1»; False = оставить исходные названия
-NUMBER_PER_COUNTRY = True     # True: номера идут заново в каждой стране; False: сквозная нумерация
+NUMBER_PER_COUNTRY = True     # True: номера заново в каждой стране; False: сквозная нумерация
 DEDUP_BY_SERVER = False       # True = не больше одного конфига на host:port
-CHECK_HYSTERIA2 = True        # hysteria2/hy2 проверять реальным трафиком (через QUIC) — как и остальные
-KEEP_UDP_PROTOCOLS = True     # то, что проверить нечем (tuic, wireguard, hysteria2 с insecure=1): оставлять как есть
+CHECK_HYSTERIA2 = True        # hysteria2/hy2 проверять реальным трафиком (QUIC)
+KEEP_UDP_PROTOCOLS = True     # то, что проверить нечем (tuic, wireguard): оставлять как есть
 FALLBACK_LEGACY_CHECK = True  # то, что Xray не умеет, проверять по TCP+TLS (иначе — выбрасывать)
 
 # --- реальная проверка через Xray ---
-XRAY_PATH = os.environ.get("XRAY_PATH", "")   # путь к бинарнику; пусто = искать в PATH и ./xray/xray
+XRAY_PATH = os.environ.get("XRAY_PATH", "")
 CHUNK_SIZE = 120              # конфигов на один процесс Xray
 PARALLEL_CHUNKS = 3           # сколько процессов Xray одновременно
-STARTUP_TIMEOUT = 20.0        # сколько ждать старта Xray, сек
-TUNNEL_TIMEOUT = 8.0          # таймаут одного запроса через туннель, сек
-DOWNLOAD_TIMEOUT = 10.0       # таймаут скачивания тестового файла, сек
-REQUIRE_DOWNLOAD = True       # дополнительно скачать файл (ловит «рукопожатие есть, данных нет»)
-MIN_DOWNLOAD_BYTES = 40_000   # сколько байт должно прийти через туннель
-RETRY_FAILED = True           # второй проход по упавшим (отсекает случайные таймауты)
-TIME_BUDGET_SEC = int(os.environ.get("TIME_BUDGET_SEC", 16 * 60))  # лимит времени на проверку
-MAX_TO_CHECK = 6000           # защита, если источник внезапно отдал мусорный огромный список
-MIN_WORKING = 10              # меньше рабочих — считаем, что что-то сломалось, файл не трогаем
-MAX_REJECT_SHARE = 0.5        # если ядро отвергло больше половины конфигов — формат устарел, файл не трогаем
-ALLOW_PRIVATE_HOSTS = False   # False = конфиги с адресом 127.x / 10.x / localhost отбрасываются
+STARTUP_TIMEOUT = 20.0
+TUNNEL_TIMEOUT = 8.0
+DOWNLOAD_TIMEOUT = 10.0
+REQUIRE_DOWNLOAD = True
+MIN_DOWNLOAD_BYTES = 40_000
+RETRY_FAILED = True
+TIME_BUDGET_SEC = int(os.environ.get("TIME_BUDGET_SEC", 16 * 60))
+MAX_TO_CHECK = 6000
+MIN_WORKING = 10
+MAX_REJECT_SHARE = 0.5
+ALLOW_PRIVATE_HOSTS = False
 
 # --- старая проверка (запасная) ---
 CONNECT_TIMEOUT = 4.0
 TLS_TIMEOUT = 5.0
 MAX_WORKERS = 120
 
-# куда стучимся ЧЕРЕЗ туннель: (url, ожидаемый код)
 TUNNEL_URLS = [
     ("http://cp.cloudflare.com/generate_204", 204),
     ("https://www.gstatic.com/generate_204", 204),
 ]
-# что скачиваем через туннель (>16 КБ, чтобы поймать обрыв после первых пакетов)
 DOWNLOAD_URLS = [
     "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js",
     "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js",
@@ -94,17 +91,55 @@ URLS = [
     "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-SNI-RU-all.txt",
     "https://raw.githubusercontent.com/zieng2/wl/refs/heads/main/vless_universal.txt",
     "https://etoneya.su/whitelist",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-all.txt"
 ]
 
-# --- платная подписка: без проверки, без переименования, всегда в самом начале ---
-PAID_ENV_VARS = ("PAID_SUB_URL",)     # секрет 1: платные подписки (можно несколько ссылок с новой строки)
-OPEN_ENV_VARS = ("PAID_SUB_URL_2",)   # секрет 2: открытые источники (добавляются к URLS, проверяются как обычно)
-PAID_REQUIRED = True   # платные ссылки заданы, но ничего не скачалось -> подписку не трогаем
-PAID_DEDUP = True      # убирать одинаковые конфиги между платными источниками (wl пересекается с полной)
+# --- платные подписки ---
+PAID_ENV_VARS = ("PAID_SUB_URL",)     # секрет 1: платные (ТЕПЕРЬ ПРОВЕРЯЮТСЯ)
+OPEN_ENV_VARS = ("PAID_SUB_URL_2",)   # секрет 2: «бесконечные»/открытые (проверяются как бесплатные)
+PAID_REQUIRED = True
+PAID_DEDUP = True
+
+# --- платные теперь проверяются ---
+CHECK_PAID = True             # платные тоже проходят реальную проверку, мёртвые удаляются
+PAID_NOCHECK_ENV_VARS = ("PAID_SUB_URL_NOCHECK",)  # панели с HWID: как есть, без проверки
+SHOW_LATENCY_MS = True        # дописывать «· 213ms» к названиям
+KEEP_UNKNOWN_NAMES = True     # непонятные названия («Глушилка» и т.п.) оставлять как есть
+FAST_MS = 450                 # порог «быстрого» по пингу с раннера (США)
+FAST_MARK = "⚡"
+
+# --- шапка подписки ---
+HEADER_TITLE = "🦡 Барсук"                          # имя + число конфигов
+HEADER_SUPPORT_URL = "https://t.me/dufu_w"
+HEADER_WEB_PAGE_URL = "https://github.com/damoyri/subscription"
+HEADER_UPDATE_INTERVAL_HOURS = 1                    # в ЧАСАХ (Render каждый час)
+HEADER_ANNOUNCE = True                              # строка статистики под названием
+HEADER_USERINFO = True                              # трафик/срок из платных панелей
+
+# --- краткие метки «к чему даёт доступ» (ищутся в исходном названии) ---
+SERVICE_TAGS = [
+    (r"chat\s*gpt|чат\s*gpt|чатгпт|\bgpt\b|openai", "🤖GPT"),
+    (r"gemini|гемини|джемини|\bbard\b|бард", "🤖Gemini"),
+    (r"claude|клод|клауд|anthropic", "🤖Claude"),
+    (r"grok|грок", "🤖Grok"),
+    (r"deepseek|дипсик", "🤖DS"),
+    (r"copilot|копайлот", "🤖Copilot"),
+    (r"perplexity|перплексити", "🤖PPLX"),
+    (r"midjourney|миджорни|\bmj\b", "🤖MJ"),
+    (r"\bsora\b|сора", "🤖Sora"),
+    (r"нейро|\bai\b|искусствен", "🤖AI"),
+    (r"youtube|ютуб|\byt\b", "▶️YT"),
+    (r"netflix|нетфликс", "🎬NF"),
+    (r"discord|дискорд", "💬DC"),
+    (r"telegram|телеграм|\bтг\b|\btg\b", "✈️TG"),
+    (r"tiktok|тикток", "🎵TT"),
+    (r"instagram|инстаграм|\binsta\b", "📷IG"),
+    (r"spotify|спотифай", "🎧SP"),
+    (r"игр|gaming|\bgame", "🎮"),
+    (r"торрент|torrent", "🧲"),
+]
 
 UDP_SCHEMES = {"hysteria", "hysteria2", "hy2", "tuic", "wireguard", "warp"}
-XRAY_UDP_SCHEMES = {"hysteria2", "hy2"}   # из UDP-протоколов реально проверить Xray умеет только эти
+XRAY_UDP_SCHEMES = {"hysteria2", "hy2"}
 SS_METHODS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305",
     "xchacha20-poly1305", "xchacha20-ietf-poly1305", "none", "plain",
@@ -115,23 +150,17 @@ SS_METHODS = {
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SSL_CTX = ssl.create_default_context()
 
-
 class Unsupported(Exception):
     """Конфиг валиден, но проверить его через Xray нельзя."""
-
 
 class Invalid(Exception):
     """Конфиг заведомо негоден (битый uuid, ключ, порт и т.п.)."""
 
-
 def log(msg=""):
     print(msg, flush=True)
 
-
 def warn(msg):
-    # аннотация в интерфейсе GitHub Actions + обычная строка в логе
     print(f"::warning::{msg}", flush=True)
-
 
 # ---------- загрузка ----------
 def is_valid_config(line: str) -> bool:
@@ -140,49 +169,70 @@ def is_valid_config(line: str) -> bool:
         return False
     return "://" in line
 
+FETCH_UAS = [
+    "Mozilla/5.0 (X11; Linux x86_64)",
+    "v2rayNG/1.9.5",
+    "Happ/3.0.0",
+    "v2ray",
+    "Karing/1.2.28.3100 platform/android",
+    "HiddifyNext",
+    "NekoBox/Android/1.4.1 (Prefer ClashMeta Format)",
+    "sing-box 1.14.0",
+    "mihomo/1.19.28",
+    "mihomo.party/v2.0.0 (clash.meta)",
+    "ClashMeta",
+    "clash-verge",
+    "FLClash",
+]
 
-def fetch_url(url: str, label: str = "") -> list:
+def fetch_url(url: str, label: str = "", meta=None) -> list:
+    """Скачивает источник. Если панель капризничает — пробует разные User-Agent.
+    В meta (если передан) кладёт заголовки ответа (subscription-userinfo и т.п.)."""
     shown = label or url
-    content = None
-    for attempt in range(1, 4):
-        try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
-            )
-            with urllib.request.urlopen(req, timeout=20) as response:
-                content = response.read(30_000_000).decode("utf-8", errors="ignore")
-            break
-        except Exception as e:
-            print(f"⚠️ Ошибка при скачивании {shown} (попытка {attempt}/3): {e}", file=sys.stderr, flush=True)
-            time.sleep(2 * attempt)
-    if content is None:
-        return []
-    # источник может отдавать base64-подписку целиком
-    stripped = "".join(content.split())
-    if "://" not in content and len(stripped) > 40:
-        try:
-            content = b64decode(stripped).decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-    return [l.strip() for l in content.splitlines() if is_valid_config(l)]
+    for ua in FETCH_UAS:
+        content, headers = None, {}
+        for attempt in range(1, 3):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=20) as response:
+                    headers = {k.lower(): v for k, v in response.getheaders()}
+                    content = response.read(30_000_000).decode("utf-8", errors="ignore")
+                break
+            except Exception as e:
+                print(f"⚠️ Ошибка при скачивании {shown} (UA {ua.split('/')[0]}, попытка {attempt}/2): {e}",
+                      file=sys.stderr, flush=True)
+                time.sleep(2 * attempt)
+        if content is None:
+            continue
+        stripped = "".join(content.split())
+        if "://" not in content and len(stripped) > 40:
+            try:
+                content = b64decode(stripped).decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+        lines = [l.strip() for l in content.splitlines() if is_valid_config(l)]
+        if lines:
+            if meta is not None:
+                body_headers = {}
+                for l in content.splitlines():
+                    m = re.match(r"^#([a-zA-Z-]+):\s*(.+)$", l.strip())
+                    if m:
+                        body_headers[m.group(1).lower()] = m.group(2).strip()
+                meta["headers"] = {**body_headers, **headers}
+                meta["ua"] = ua
+            return lines
+    return []
 
-
-# ---------- парсинг (старый, для запасной проверки/сортировки) ----------
+# ---------- парсинг (для запасной проверки/сортировки) ----------
 def b64decode(data: str) -> bytes:
     data = data.strip().replace("-", "+").replace("_", "/")
     data += "=" * (-len(data) % 4)
     return base64.b64decode(data)
 
-
 def parse_config(line: str):
-    """
-    Возвращает dict: scheme, host, port, tls(bool), sni(str|None)
-    или None, если распарсить не удалось.
-    """
     try:
         scheme = line.split("://", 1)[0].lower()
         rest = line.split("://", 1)[1]
-        # ---- vmess: base64(json) ----
         if scheme == "vmess":
             raw = rest.split("#", 1)[0]
             cfg = json.loads(b64decode(raw).decode("utf-8", errors="ignore"))
@@ -191,7 +241,6 @@ def parse_config(line: str):
             tls = str(cfg.get("tls", "")).lower() in ("tls", "reality", "true", "1")
             sni = cfg.get("sni") or cfg.get("host") or host
             return mk(scheme, host, port, tls, sni)
-        # ---- ss: может быть base64 целиком ----
         if scheme in ("ss", "ssr") and "@" not in rest.split("#", 1)[0]:
             raw = rest.split("#", 1)[0]
             decoded = b64decode(raw).decode("utf-8", errors="ignore")
@@ -200,39 +249,31 @@ def parse_config(line: str):
                 host, port = split_hostport(hostport)
                 return mk(scheme, host, port, False, None)
             return None
-        # ---- остальное: uuid/pass@host:port?params#name ----
         u = urllib.parse.urlsplit(line)
         host = u.hostname
         port = u.port
         q = urllib.parse.parse_qs(u.query)
         security = (q.get("security", [""])[0] or "").lower()
         tls = security in ("tls", "reality", "xtls") or scheme in ("trojan", "hysteria2", "hy2", "tuic")
-        sni = (
-            q.get("sni", [None])[0]
-            or q.get("peer", [None])[0]
-            or q.get("host", [None])[0]
-            or host
-        )
+        sni = (q.get("sni", [None])[0] or q.get("peer", [None])[0]
+               or q.get("host", [None])[0] or host)
         if not port:
             port = 443
         return mk(scheme, host, port, tls, sni)
     except Exception:
         return None
 
-
 def split_hostport(s: str):
-    if s.startswith("["):  # IPv6
+    if s.startswith("["):
         host, _, port = s[1:].partition("]:")
         return host, int(port)
     host, _, port = s.rpartition(":")
     return host, int(port)
 
-
 def mk(scheme, host, port, tls, sni):
     if not host or not port or port < 1 or port > 65535:
         return None
     return {"scheme": scheme, "host": host, "port": int(port), "tls": bool(tls), "sni": sni}
-
 
 def get_name(cfg: str) -> str:
     try:
@@ -244,7 +285,6 @@ def get_name(cfg: str) -> str:
     except Exception:
         pass
     return ""
-
 
 # ---------- названия: флаг + страна по-русски + номер ----------
 _COUNTRIES = """
@@ -415,7 +455,7 @@ UY Уругвай
 UZ Узбекистан
 VA Ватикан
 VE Венесуэла
-VG Британские Виргинские острова
+VG Виргинские острова
 VN Вьетнам
 XK Косово
 YE Йемен
@@ -425,7 +465,6 @@ ZW Зимбабве
 """
 COUNTRIES_RU = dict(line.split(" ", 1) for line in _COUNTRIES.strip().splitlines())
 
-# если флага в названии нет, но страна написана словами
 _EN_FALLBACK = [
     (r"\b(usa|united states|america)\b", "US"), (r"\b(united kingdom|britain|england)\b", "GB"),
     (r"\bgermany\b", "DE"), (r"\bfrance\b", "FR"), (r"\bnetherlands?\b", "NL"), (r"\bfinland\b", "FI"),
@@ -440,18 +479,15 @@ _EN_FALLBACK = [
 ]
 _FLAG_RE = re.compile("[\U0001F1E6-\U0001F1FF]{2}")
 
-
 def flag_to_code(flag: str) -> str:
     return "".join(chr(ord(c) - 0x1F1E6 + 65) for c in flag)
-
 
 def code_to_flag(code: str) -> str:
     return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code)
 
-
 def classify(cfg: str):
     """(группа, ключ сортировки, базовое название).
-    Группы: 0 — страны (по алфавиту), 1 — Anycast, 2 — неизвестно, 3 — Россия (в самом конце)."""
+    Группы: 0 — страны, 1 — Anycast, 2 — неизвестно, 3 — Россия."""
     name = get_name(cfg)
     low = name.lower()
     codes = []
@@ -475,9 +511,7 @@ def classify(cfg: str):
         return 3, "", label
     return 0, COUNTRIES_RU[code], label
 
-
 def set_name(cfg: str, name: str) -> str:
-    """Подставляет новое название в ссылку любого типа."""
     if cfg.lower().startswith("vmess://"):
         try:
             raw = cfg.split("://", 1)[1].split("#", 1)[0]
@@ -487,30 +521,48 @@ def set_name(cfg: str, name: str) -> str:
             return "vmess://" + base64.b64encode(packed).decode()
         except Exception:
             return cfg
-    # '#' внутри названия обязательно кодируется (%23), иначе ссылка ломается
     return cfg.split("#", 1)[0] + "#" + urllib.parse.quote(name, safe="")
 
+def service_tag(name: str) -> str:
+    """Краткая метка доступа по исходному названию: «· 🤖GPT/▶️YT»."""
+    low = (name or "").lower()
+    tags = [t for rx, t in SERVICE_TAGS if re.search(rx, low)]
+    return " · " + "/".join(tags[:2]) if tags else ""
 
 def arrange_and_rename(chosen: list) -> list:
-    """chosen: [(задержка, порядок, ссылка)] -> готовые ссылки: отсортированы по странам, названия по шаблону."""
+    """chosen: [(задержка, порядок, ссылка)]. Быстрые наверх (пинг с раннера, США).
+    Страна — как у бесплатных; непонятные названия остаются как есть; ⚡ = вероятно быстрый."""
     rows = []
     for lat, order, cfg in chosen:
         group, sort_name, label = classify(cfg)
-        tie = lat if SORT_BY_LATENCY else 0
-        rows.append(((group, sort_name, tie, order), label, cfg))
-    rows.sort(key=lambda r: r[0])
+        if 0 < lat < MAX_LATENCY_MS:
+            bucket = 0                      # подтверждены реальным трафиком
+        elif lat == float("inf"):
+            bucket = 2                      # UDP без проверки — в самый конец
+        else:
+            bucket = 1                      # только TCP+TLS / без проверки — после быстрых
+        rows.append((bucket, lat if SORT_BY_LATENCY else 0, order, group, label, cfg, lat))
+    rows.sort(key=lambda r: r[:3])
     counters, out = Counter(), []
-    for _, label, cfg in rows:
-        counters[label if NUMBER_PER_COUNTRY else ""] += 1
-        n = counters[label if NUMBER_PER_COUNTRY else ""]
-        out.append(set_name(cfg, f"{label} #{n}") if RENAME_CONFIGS else cfg)
+    for bucket, _, order, group, label, cfg, lat in rows:
+        orig = get_name(cfg)
+        if group == 2 and KEEP_UNKNOWN_NAMES and orig.strip():
+            name = orig.strip()             # «Глушилка» и прочие непонятные — как есть
+        else:
+            counters[label if NUMBER_PER_COUNTRY else ""] += 1
+            n = counters[label if NUMBER_PER_COUNTRY else ""]
+            name = f"{label} #{n}" if RENAME_CONFIGS else (orig or label)
+        name += service_tag(orig)
+        if SHOW_LATENCY_MS and 0 < lat < MAX_LATENCY_MS:
+            name += f" · {int(lat)}ms"
+        if 0 < lat <= FAST_MS:
+            name = FAST_MARK + " " + name
+        out.append(set_name(cfg, name))
     return out
-
 
 # ---------- конвертер ссылка -> outbound Xray ----------
 def flat_params(query: str) -> dict:
     return {k.lower(): v[0] for k, v in urllib.parse.parse_qs(query).items() if v and v[0] != ""}
-
 
 def check_host(host):
     if not host or len(host) > 253 or any(c.isspace() for c in host):
@@ -527,15 +579,12 @@ def check_host(host):
                                or ip.is_unspecified or ip.is_reserved or ip.is_multicast):
             raise Invalid("приватный/служебный IP")
 
-
 def check_port(port):
     if port is None or not (1 <= int(port) <= 65535):
         raise Invalid("порт")
     return int(port)
 
-
 def build_stream(p: dict, host: str, default_security: str) -> dict:
-    """p — параметры ссылки в нижнем регистре. Возвращает streamSettings для Xray."""
     net = (p.get("type") or p.get("net") or "tcp").lower()
     if net == "raw":
         net = "tcp"
@@ -544,10 +593,7 @@ def build_stream(p: dict, host: str, default_security: str) -> dict:
         sec = "tls"
     if sec not in ("none", "tls", "reality"):
         raise Unsupported(f"security={sec}")
-
     stream = {"security": sec}
-
-    # ---- транспорт ----
     if net == "tcp":
         if (p.get("headertype") or "none").lower() not in ("none", ""):
             raise Unsupported("tcp headerType")
@@ -588,7 +634,6 @@ def build_stream(p: dict, host: str, default_security: str) -> dict:
     else:
         raise Unsupported(f"транспорт {net}")
 
-    # ---- защита ----
     def truthy(v):
         return str(v).lower() in ("1", "true", "yes")
 
@@ -635,7 +680,6 @@ def build_stream(p: dict, host: str, default_security: str) -> dict:
         stream["realitySettings"] = r
     return stream
 
-
 def _vless_or_trojan(scheme: str, line: str) -> dict:
     u = urllib.parse.urlsplit(line)
     try:
@@ -665,7 +709,6 @@ def _vless_or_trojan(scheme: str, line: str) -> dict:
         "settings": {"servers": [{"address": host, "port": port, "password": secret}]},
         "streamSettings": build_stream(p, host, "tls"),
     }
-
 
 def _vmess(rest: str) -> dict:
     try:
@@ -707,7 +750,6 @@ def _vmess(rest: str) -> dict:
         "streamSettings": build_stream(p, host, "none"),
     }
 
-
 def _ss(line: str) -> dict:
     body = line.split("://", 1)[1]
     main_part = body.split("#", 1)[0]
@@ -739,9 +781,7 @@ def _ss(line: str) -> dict:
         "settings": {"servers": [{"address": host, "port": port, "method": method, "password": password}]},
     }
 
-
 def _hysteria2(line: str) -> dict:
-    """hysteria2://auth@host:port[,порты]?sni=..&pinSHA256=..&obfs=salamander&obfs-password=..&fm={..}#имя"""
     body = line.split("://", 1)[1].split("#", 1)[0]
     main_part, _, query = body.partition("?")
     main_part = main_part.rstrip("/")
@@ -759,21 +799,18 @@ def _hysteria2(line: str) -> dict:
     else:
         host, ports = hostport, ""
     check_host(host)
-    # «443,5000-6000» — port hopping: для проверки достаточно первого порта
     first = re.split(r"[,-]", ports)[0] if ports else "443"
     try:
         port = check_port(int(first))
     except ValueError:
         raise Invalid("порт")
-
     p = flat_params(query)
-    truthy = lambda v: str(v).lower() in ("1", "true", "yes")  # noqa: E731
+    truthy = lambda v: str(v).lower() in ("1", "true", "yes")
     pin = (p.get("pinsha256") or "").replace(":", "").replace(" ", "").lower()
     if pin and not re.fullmatch(r"[0-9a-f]{64}", pin):
         raise Unsupported("pinSHA256 в неизвестном формате")
     if (truthy(p.get("insecure", "")) or truthy(p.get("allowinsecure", ""))) and not pin:
         raise Unsupported("insecure=1 без pinSHA256 (Xray убрал allowInsecure)")
-
     tls = {"alpn": [a for a in (p.get("alpn") or "h3").split(",") if a]}
     sni = p.get("sni") or p.get("peer") or ""
     if not sni:
@@ -785,8 +822,6 @@ def _hysteria2(line: str) -> dict:
         tls["serverName"] = sni
     if pin:
         tls["pinnedPeerCertSha256"] = pin
-
-    # обфускация salamander: либо obfs=/obfs-password=, либо JSON в fm= (формат Xray)
     masks = []
     obfs = (p.get("obfs") or "").lower()
     if obfs:
@@ -809,7 +844,6 @@ def _hysteria2(line: str) -> dict:
                 item = {"type": "salamander", "settings": {"password": pw}}
                 if item not in masks:
                     masks.append(item)
-
     stream = {"network": "hysteria", "security": "tls", "tlsSettings": tls,
               "hysteriaSettings": {"version": 2, "auth": auth}}
     if masks:
@@ -820,178 +854,148 @@ def _hysteria2(line: str) -> dict:
         "streamSettings": stream,
     }
 
-
 def to_outbound(line: str) -> dict:
     scheme = line.split("://", 1)[0].lower()
-    if scheme in XRAY_UDP_SCHEMES:
-        return _hysteria2(line)
-    if scheme == "vmess":
-        return _vmess(line.split("://", 1)[1])
+    rest = line.split("://", 1)[1]
     if scheme in ("vless", "trojan"):
         return _vless_or_trojan(scheme, line)
+    if scheme == "vmess":
+        return _vmess(rest)
     if scheme == "ss":
         return _ss(line)
-    raise Unsupported(f"схема {scheme}")
+    if scheme in ("hysteria2", "hy2"):
+        return _hysteria2(line)
+    raise Unsupported(f"протокол {scheme}")
 
-
-# ---------- запуск ядра ----------
-_LIVE = set()
-_LIVE_LOCK = threading.Lock()
+# ---------- пул портов и процессы ядра ----------
 _PORT_LOCK = threading.Lock()
-_PORTS_BUSY = set()
+_USED_PORTS = set()
+_CORES_LOCK = threading.Lock()
+_CORES = []
 
-
-def kill_all_cores(*_):
-    with _LIVE_LOCK:
-        procs = list(_LIVE)
-    for p in procs:
-        _kill(p)
-
-
-def _kill(proc):
-    try:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except Exception:
-                proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    with _LIVE_LOCK:
-        _LIVE.discard(proc)
-
-
-def _on_signal(signum, _frame):
-    kill_all_cores()
-    sys.exit(128 + signum)
-
-
-def find_core() -> str:
-    cands = [XRAY_PATH, shutil.which("xray") or "", "./xray/xray", "./xray"]
-    for c in cands:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return os.path.abspath(c)
-    return ""
-
-
-def reserve_ports(n: int) -> list:
-    """Свободные порты вне эфемерного диапазона (чтобы не пересекаться с исходящими соединениями)."""
+def acquire_ports(n: int) -> list:
     with _PORT_LOCK:
         ports = []
         tries = 0
-        while len(ports) < n and tries < n * 50 + 100:
+        while len(ports) < n and tries < n * 50:
             tries += 1
-            port = random.randint(20000, 32000)
-            if port in _PORTS_BUSY or port in ports:
+            p = random.randint(20000, 60000)
+            if p in _USED_PORTS:
                 continue
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s = socket.socket()
             try:
-                s.bind(("127.0.0.1", port))
+                s.bind(("127.0.0.1", p))
+                s.close()
             except OSError:
                 continue
-            finally:
-                s.close()
-            ports.append(port)
+            _USED_PORTS.add(p)
+            ports.append(p)
         if len(ports) < n:
-            raise RuntimeError("не нашлось свободных портов")
-        _PORTS_BUSY.update(ports)
+            release_ports(ports)
+            raise RuntimeError("не удалось выделить порты")
         return ports
-
 
 def release_ports(ports):
     with _PORT_LOCK:
-        _PORTS_BUSY.difference_update(ports)
+        for p in ports:
+            _USED_PORTS.discard(p)
 
+def _kill(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
 
-def build_core_config(outbounds: list, ports: list) -> dict:
-    inbounds, outs, rules = [], [], []
-    for i, (ob, port) in enumerate(zip(outbounds, ports)):
-        itag, otag = f"i{i}", f"o{i}"
-        inbounds.append({
-            "tag": itag, "listen": "127.0.0.1", "port": port, "protocol": "socks",
-            "settings": {"auth": "noauth", "udp": False},
-        })
-        ob = dict(ob)
-        ob["tag"] = otag
-        outs.append(ob)
-        rules.append({"type": "field", "inboundTag": [itag], "outboundTag": otag})
-    outs.append({"tag": "block", "protocol": "blackhole"})
-    return {
-        "log": {"loglevel": "error"},
-        "inbounds": inbounds,
-        "outbounds": outs,
-        "routing": {"domainStrategy": "AsIs", "rules": rules},
-    }
+def kill_all_cores():
+    with _CORES_LOCK:
+        procs = list(_CORES)
+    for p in procs:
+        _kill(p)
 
+def _on_signal(signum, frame):
+    kill_all_cores()
+    sys.exit(1)
+
+def find_core() -> str:
+    cands = []
+    if XRAY_PATH:
+        cands.append(XRAY_PATH)
+    w = shutil.which("xray")
+    if w:
+        cands.append(w)
+    cands += [os.path.join("xray", "xray"), os.path.join(".", "xray", "xray"), "xray"]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
 
 class CoreInstance:
-    """Один процесс Xray: N SOCKS-входов, каждый ведёт в свой outbound."""
-
+    """Один процесс Xray с N SOCKS-входами, каждый смотрит в свой outbound."""
     def __init__(self, core: str):
         self.core = core
         self.proc = None
         self.ports = []
-        self.dir = None
-        self.error = ""
+        self.dir = ""
+        self._err_path = ""
 
     def start(self, outbounds: list) -> bool:
-        self.ports = reserve_ports(len(outbounds))
-        self.dir = tempfile.mkdtemp(prefix="xchk_")
-        cfg_path = os.path.join(self.dir, "config.json")
-        log_path = os.path.join(self.dir, "core.log")
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(build_core_config(outbounds, self.ports), f)
-        logf = open(log_path, "wb")
+        self.dir = tempfile.mkdtemp(prefix="xray_chk_")
         try:
-            self.proc = subprocess.Popen(
-                [self.core, "run", "-c", cfg_path],
-                stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
-                start_new_session=True, cwd=self.dir,
-            )
-        except Exception as e:
-            self.error = f"не запустился: {e}"
+            self.ports = acquire_ports(len(outbounds))
+        except Exception:
             return False
-        finally:
-            logf.close()
-        with _LIVE_LOCK:
-            _LIVE.add(self.proc)
-        if self._wait_ready():
-            return True
-        self.error = self._log_tail() or "ядро не поднялось"
-        return False
-
-    def _wait_ready(self) -> bool:
+        inbounds, rules = [], []
+        for i, port in enumerate(self.ports):
+            inbounds.append({"tag": f"in-{i}", "listen": "127.0.0.1", "port": port,
+                             "protocol": "socks", "settings": {"udp": True, "auth": "noauth"}})
+            rules.append({"type": "field", "inboundTag": [f"in-{i}"], "outboundTag": f"out-{i}"})
+        for i, ob in enumerate(outbounds):
+            ob = dict(ob)
+            ob["tag"] = f"out-{i}"
+        cfg = {"log": {"loglevel": "warning"}, "inbounds": inbounds,
+               "outbounds": outbounds, "routing": {"domainStrategy": "AsIs", "rules": rules}}
+        path = os.path.join(self.dir, "config.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        self._err_path = os.path.join(self.dir, "err.log")
+        try:
+            errf = open(self._err_path, "wb")
+            kwargs = {"start_new_session": True} if os.name == "posix" else {}
+            self.proc = subprocess.Popen([self.core, "run", "-c", path],
+                                         stdout=errf, stderr=errf, **kwargs)
+        except Exception:
+            return False
+        with _CORES_LOCK:
+            _CORES.append(self.proc)
         end = time.monotonic() + STARTUP_TIMEOUT
-        pending = list(self.ports)
-        while pending and time.monotonic() < end:
+        while time.monotonic() < end:
             if self.proc.poll() is not None:
                 return False
-            still = []
-            for port in pending:
-                try:
-                    socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
-                except OSError:
-                    still.append(port)
-            pending = still
-            if pending:
+            try:
+                s = socket.create_connection(("127.0.0.1", self.ports[0]), timeout=0.5)
+                s.close()
+                return True
+            except OSError:
                 time.sleep(0.2)
-        return not pending
+        return False
 
-    def _log_tail(self) -> str:
+    @property
+    def error(self) -> str:
         try:
-            with open(os.path.join(self.dir, "core.log"), "rb") as f:
-                data = f.read()[-600:]
+            with open(self._err_path, "rb") as f:
+                data = f.read()
             text = re.sub(r"\x1b\[[0-9;]*m", "", data.decode("utf-8", errors="ignore"))
             return " ".join(text.split())[-300:]
         except Exception:
@@ -1004,7 +1008,6 @@ class CoreInstance:
         if self.dir:
             shutil.rmtree(self.dir, ignore_errors=True)
 
-
 # ---------- HTTP через SOCKS5 (без сторонних библиотек) ----------
 def _recv_exact(s, n):
     buf = b""
@@ -1015,10 +1018,7 @@ def _recv_exact(s, n):
         buf += chunk
     return buf
 
-
 def http_get_via_socks(port: int, url: str, timeout: float, stop_after=None):
-    """GET через локальный SOCKS5. Возвращает (код ответа, байт тела).
-    stop_after — прекратить чтение, когда набрано столько байт тела."""
     u = urllib.parse.urlsplit(url)
     host = u.hostname
     https = u.scheme == "https"
@@ -1084,7 +1084,6 @@ def http_get_via_socks(port: int, url: str, timeout: float, stop_after=None):
             except Exception:
                 pass
 
-
 def short_err(e: Exception) -> str:
     if isinstance(e, (TimeoutError, socket.timeout)):
         return "таймаут"
@@ -1094,9 +1093,7 @@ def short_err(e: Exception) -> str:
         return str(e) or "обрыв"
     return type(e).__name__
 
-
 def check_via_port(port: int, deadline: float):
-    """Реальная проверка одного конфига. Возвращает (ok, задержка_мс|None, причина)."""
     last = "нет ответа"
     latency = None
     for url, want in TUNNEL_URLS:
@@ -1115,7 +1112,6 @@ def check_via_port(port: int, deadline: float):
         return False, None, f"туннель: {last}"
     if latency > MAX_LATENCY_MS:
         return False, latency, f"медленный: {int(latency)} мс"
-
     if REQUIRE_DOWNLOAD:
         got, last = 0, "нет ответа"
         for url in DOWNLOAD_URLS:
@@ -1132,11 +1128,8 @@ def check_via_port(port: int, deadline: float):
         return False, latency, f"загрузка: {last}"
     return True, latency, "ok"
 
-
 # ---------- пакетная проверка ----------
 def run_chunk(chunk: list, core: str, deadline: float) -> dict:
-    """chunk: [(idx, cfg, outbound)] -> {idx: (ok, latency, reason)}.
-    Если Xray не стартует из-за одного кривого конфига — делим пополам, пока не найдём виновника."""
     if time.monotonic() > deadline:
         return {i: (False, None, "лимит времени") for i, _, _ in chunk}
     inst = CoreInstance(core)
@@ -1163,7 +1156,6 @@ def run_chunk(chunk: list, core: str, deadline: float) -> dict:
     out.update(run_chunk(chunk[mid:], core, deadline))
     return out
 
-
 def run_pass(items: list, core: str, deadline: float) -> dict:
     chunks = [items[i:i + CHUNK_SIZE] for i in range(0, len(items), CHUNK_SIZE)]
     results, done = {}, 0
@@ -1179,10 +1171,8 @@ def run_pass(items: list, core: str, deadline: float) -> dict:
             log(f"   пакетов {done}/{len(chunks)} | проверено {len(results)}/{len(items)} | рабочих {alive}")
     return results
 
-
 def is_retryable(reason: str) -> bool:
     return reason.startswith("туннель") or reason.startswith("загрузка")
-
 
 def verify_with_core(items: list, core: str, deadline: float) -> dict:
     results = {}
@@ -1202,10 +1192,7 @@ def verify_with_core(items: list, core: str, deadline: float) -> dict:
         pending = retry
     return results
 
-
 def selftest(core: str):
-    """Контроль без VPN: ядро стартует, а у раннера есть доступ к тестовым адресам
-    (запрос идёт через freedom-outbound). Возвращает (ok, сообщение, скачивание_работает)."""
     inst = CoreInstance(core)
     try:
         if not inst.start([{"protocol": "freedom", "settings": {}}]):
@@ -1237,10 +1224,8 @@ def selftest(core: str):
     finally:
         inst.close()
 
-
 # ---------- запасная проверка (TCP + TLS) ----------
 def check_alive(info: dict):
-    """Возвращает задержку в мс или None, если сервер не отвечает."""
     host, port = info["host"], info["port"]
     start = time.perf_counter()
     try:
@@ -1251,13 +1236,12 @@ def check_alive(info: dict):
         if info["tls"]:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE          # у Reality/самоподписанных проверять нечего
+            ctx.verify_mode = ssl.CERT_NONE
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             sock.settimeout(TLS_TIMEOUT)
             with ctx.wrap_socket(sock, server_hostname=info["sni"] or host) as ssock:
                 if ssock.version() not in ("TLSv1.2", "TLSv1.3"):
                     return None
-        # (раньше для не-TLS конфигов здесь возвращался None — они всегда считались мёртвыми)
         return (time.perf_counter() - start) * 1000
     except Exception:
         return None
@@ -1267,9 +1251,7 @@ def check_alive(info: dict):
         except Exception:
             pass
 
-
 def legacy_check_many(items: list) -> dict:
-    """items: [(idx, cfg)] -> {idx: latency|None}"""
     out = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futs = {}
@@ -1286,7 +1268,6 @@ def legacy_check_many(items: list) -> dict:
                 out[futs[fut]] = None
     return out
 
-
 # ---------- вывод ----------
 def write_summary(lines):
     path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -1298,17 +1279,13 @@ def write_summary(lines):
     except Exception:
         pass
 
-
 def write_atomic(path: str, text: str):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(tmp, path)
 
-
 def link_key(cfg: str) -> str:
-    """Ключ для поиска дублей: ссылка без названия и без зависимости от порядка query-параметров
-    (у vmess название внутри base64-json). Сама ссылка при этом НЕ меняется — ключ только для сравнения."""
     if cfg.lower().startswith("vmess://"):
         try:
             j = json.loads(b64decode(cfg.split("://", 1)[1].split("#", 1)[0]).decode("utf-8", errors="ignore"))
@@ -1326,11 +1303,63 @@ def link_key(cfg: str) -> str:
         pass
     return base
 
+# ---------- шапка подписки ----------
+def _b64s(text: str) -> str:
+    return "base64:" + base64.b64encode(text.encode("utf-8")).decode()
 
-# ---------- платная подписка (как есть, без проверки, в начало) ----------
+def merge_userinfo(userinfos: list) -> str:
+    up = down = total = expire = 0
+    found = False
+    for ui in userinfos:
+        vals = {}
+        for part in ui.split(";"):
+            if "=" in part:
+                k, _, v = part.strip().partition("=")
+                try:
+                    vals[k.strip()] = int(float(v.strip()))
+                except ValueError:
+                    pass
+        if not vals:
+            continue
+        found = True
+        up += vals.get("upload", 0)
+        down += vals.get("download", 0)
+        total += vals.get("total", 0)
+        expire = max(expire, vals.get("expire", 0))
+    if not found:
+        return ""
+    s = f"upload={up}; download={down}; total={total}"
+    if expire:
+        s += f"; expire={expire}"
+    return s
+
+def build_headers(total, paid_alive, paid_total, free_alive, free_total, unchecked, userinfos) -> list:
+    from datetime import datetime, timedelta, timezone
+    msk = datetime.now(timezone.utc) + timedelta(hours=3)
+    lines = [
+        "#profile-title: " + _b64s(f"{HEADER_TITLE} | {total} конфигов"),
+        f"#profile-update-interval: {HEADER_UPDATE_INTERVAL_HOURS}",
+        "#support-url: " + HEADER_SUPPORT_URL,
+        "#profile-web-page-url: " + HEADER_WEB_PAGE_URL,
+    ]
+    if HEADER_ANNOUNCE:
+        parts = [f"📦 всего: {total}"]
+        if paid_total:
+            parts.append(f"💎 {paid_alive}/{paid_total}")
+        parts.append(f"🆓 {free_alive}/{free_total}")
+        if unchecked:
+            parts.append(f"❔ без проверки: {unchecked}")
+        parts.append("🕒 " + msk.strftime("%d.%m %H:%M МСК"))
+        parts.append("⚡ — быстрый (вероятно, но не точно: пинг из США)")
+        lines.append("#announce: " + _b64s(" | ".join(parts)))
+    if HEADER_USERINFO:
+        ui = merge_userinfo(userinfos)
+        if ui:
+            lines.append("#subscription-userinfo: " + ui)
+    return lines
+
+# ---------- источники из env ----------
 def urls_from_env(var_names) -> list:
-    """[(имя_переменной, ссылка)] из env. В одной переменной может быть несколько ссылок —
-    с новой строки, через пробел, запятую или точку с запятой. Дубли ссылок убираются."""
     out, seen = [], set()
     for var in var_names:
         for u in re.split(r"[\s,;]+", (os.environ.get(var) or "").strip()):
@@ -1339,30 +1368,37 @@ def urls_from_env(var_names) -> list:
                 out.append((var, u))
     return out
 
-
-def fetch_paid() -> list:
-    """Скачивает платные подписки и возвращает ссылки КАК ЕСТЬ (имена не трогаем).
+def fetch_paid():
+    """Скачивает платные подписки. Возвращает (ссылки, статистика по источникам, userinfo-строки).
     Сами URL в лог не печатаем — в них токен."""
     sources = urls_from_env(PAID_ENV_VARS)
     if not sources:
         log("💎 Платные источники не заданы (секрет PAID_SUB_URL пуст)")
-        return []
-    out, seen = [], set()
+        return [], [], []
+    out, seen, stats, userinfos = [], [], [], []
     for n, (var, url) in enumerate(sources, 1):
-        label = f"{var} (ссылка {n})"
+        label = f"💎 платный #{n}"
         log(f"💎 Скачиваем платный источник: {label}")
-        fetched = fetch_url(url, label=label)
+        meta = {}
+        fetched = fetch_url(url, label=label, meta=meta)
         log(f"   Найдено {len(fetched)} конфигов")
+        keys = set()
         for cfg in fetched:
-            if PAID_DEDUP:
-                k = link_key(cfg)
-                if k in seen:
-                    continue
-                seen.add(k)
+            k = link_key(cfg)
+            keys.add(k)
+            if PAID_DEDUP and k in seen:
+                continue
+            seen.add(k)
             out.append(cfg)
-    log(f"💎 Платных всего: {len(out)} — пойдут в начало подписки без проверки")
-    return out
-
+        stats.append({"label": label, "total": len(fetched), "keys": keys})
+        ui = (meta.get("headers") or {}).get("subscription-userinfo", "")
+        if ui:
+            userinfos.append(ui)
+    if CHECK_PAID:
+        log(f"💎 Платных всего: {len(out)} — проверяются реальным трафиком вместе с остальными")
+    else:
+        log(f"💎 Платных всего: {len(out)} — без проверки, в начало")
+    return out, stats, userinfos
 
 def main():
     try:
@@ -1381,7 +1417,7 @@ def main():
 
     t_start = time.monotonic()
 
-    # 1. уже имеющиеся конфиги
+    # 1. уже имеющиеся конфиги (строки шапки с # отбрасываются сами)
     existing = []
     if os.path.exists(OUTPUT_FILE):
         try:
@@ -1391,31 +1427,52 @@ def main():
         except Exception as e:
             print(f"⚠️ Ошибка чтения {OUTPUT_FILE}: {e}", file=sys.stderr)
 
-    # 1.5 платная подписка: как есть, без проверки и переименования, всегда в начало
-    paid = fetch_paid()
+    # 1.5 платные подписки
+    paid, paid_stats, userinfos = fetch_paid()
     if PAID_REQUIRED and urls_from_env(PAID_ENV_VARS) and not paid:
         warn("Платные источники заданы, но ни один не отдал конфиги — подписку не трогаем")
         return 0
     paid_keys = {link_key(c) for c in paid}
 
-    # 2. свежие открытые: ссылки из кода + из секрета PAID_SUB_URL_2, без дублей источников
+    # панели, которые не отдают конфиги скрипту (HWID и т.п.): как есть, без проверки, в начало
+    paid_nocheck, seen_nc = [], set(paid_keys)
+    for n, (var, url) in enumerate(urls_from_env(PAID_NOCHECK_ENV_VARS), 1):
+        label = f"💎 без проверки #{n}"
+        log(f"💎 Скачиваем {label}")
+        meta = {}
+        fetched = fetch_url(url, label=label, meta=meta)
+        log(f"   Найдено {len(fetched)} конфигов")
+        for cfg in fetched:
+            k = link_key(cfg)
+            if k in seen_nc:
+                continue
+            seen_nc.add(k)
+            paid_nocheck.append(cfg)
+        ui = (meta.get("headers") or {}).get("subscription-userinfo", "")
+        if ui:
+            userinfos.append(ui)
+    nocheck_keys = {link_key(c) for c in paid_nocheck}
+
+    # 2. открытые/«бесконечные» источники + статистика по каждому
     open_urls = []
     for u in list(URLS) + [u for _, u in urls_from_env(OPEN_ENV_VARS)]:
         if u not in open_urls:
             open_urls.append(u)
-    downloaded = []
+    downloaded, open_stats = [], []
     for url in open_urls:
         log(f"📥 Скачиваем: {url}")
         fetched = fetch_url(url)
         log(f"   Найдено {len(fetched)} конфигов")
+        u = urllib.parse.urlsplit(url)
+        label = "🆓 " + u.netloc + "/" + u.path.rsplit("/", 1)[-1][:28]
+        open_stats.append({"label": label, "total": len(fetched), "keys": {link_key(c) for c in fetched}})
         downloaded.extend(fetched)
     if not downloaded:
-        warn("Ни один источник не отдал конфиги — проверяем только то, что уже в подписке")
+        warn("Ни один открытый источник не отдал конфиги — проверяем только то, что уже в подписке")
 
-    # 3. новые наверх, старые вниз, дедуп везде.
-    # Ключи платных уже в seen -> любой открытый/старый дубль платного конфига удаляется.
-    combined, seen, seen_servers = [], set(paid_keys), set()
-    for cfg in downloaded + existing:
+    # 3. платные первыми (побеждают в дедупе), затем свежие открытые, затем старые из файла
+    combined, seen, seen_servers = [], set(nocheck_keys), set()
+    for cfg in paid + downloaded + existing:
         k = link_key(cfg)
         if k in seen:
             continue
@@ -1431,18 +1488,20 @@ def main():
     if len(combined) > MAX_TO_CHECK:
         warn(f"Конфигов {len(combined)} — проверяем только первые {MAX_TO_CHECK}")
         combined = combined[:MAX_TO_CHECK]
-    log(f"\n📊 Всего уникальных конфигов: {len(combined)}")
+    log(f"\n📊 Всего уникальных конфигов: {len(combined)} (из них платных: {len(paid)})")
 
-    if not combined:
+    if not combined and not paid_nocheck:
         warn("Конфигов нет — файл не трогаем")
         return 0
 
     # 4. проверка
     if not CHECK_ENABLED:
-        public = combined[:max(0, MAX_CONFIGS - len(paid))]
-        final = paid + public
-        write_atomic(OUTPUT_FILE, "".join(c + "\n" for c in final))
-        log(f"✅ Проверка выключена, сохранено {len(final)} в {OUTPUT_FILE} (платных: {len(paid)})")
+        public = [c for c in combined if link_key(c) not in paid_keys]
+        public = public[:max(0, MAX_CONFIGS - len(paid) - len(paid_nocheck))]
+        final = paid_nocheck + paid + public
+        headers = build_headers(len(final), len(paid), len(paid), len(public), len(public), len(paid_nocheck), userinfos)
+        write_atomic(OUTPUT_FILE, "".join(l + "\n" for l in headers + final))
+        log(f"✅ Проверка выключена, сохранено {len(final)} в {OUTPUT_FILE}")
         return 0
 
     core = find_core()
@@ -1471,9 +1530,13 @@ def main():
             dead.append((cfg, f"udp-протокол, проверка невозможна: {why}"))
 
     xray_items, legacy_items, udp_items, dead = [], [], [], []
+    paid_unchecked = []  # платные при CHECK_PAID=False
     for idx, cfg in enumerate(combined):
         scheme = cfg.split("://", 1)[0].lower()
         is_udp = scheme in UDP_SCHEMES
+        if not CHECK_PAID and link_key(cfg) in paid_keys:
+            paid_unchecked.append((0.0, idx, cfg))
+            continue
         if is_udp and not (CHECK_HYSTERIA2 and scheme in XRAY_UDP_SCHEMES):
             keep_unchecked_udp(idx, cfg, scheme)
             continue
@@ -1491,9 +1554,8 @@ def main():
         except Exception as e:
             dead.append((cfg, f"ошибка разбора: {type(e).__name__}"))
     hy_items = [it for it in xray_items if it[1].split("://", 1)[0].lower() in XRAY_UDP_SCHEMES]
-    log(f"🗂 К реальной проверке: {len(xray_items)} (из них hysteria2: {len(hy_items)}) | "
-        f"по TCP+TLS: {len(legacy_items)} | UDP (без проверки): {len(udp_items)} | "
-        f"сразу отброшено: {len(dead)}")
+    log(f"🗂 К реальной проверке: {len(xray_items)} (hysteria2: {len(hy_items)}) | "
+        f"по TCP+TLS: {len(legacy_items)} | UDP без проверки: {len(udp_items)} | сразу отброшено: {len(dead)}")
 
     alive = []   # (latency, order, cfg)
     rejected = 0
@@ -1509,8 +1571,7 @@ def main():
                     rejected += 1
     real_alive = len(alive)
 
-    # Страховка: если не прошёл НИ ОДИН hysteria2, скорее всего UDP с раннера не ходит (или сменился формат),
-    # а не все эти серверы мертвы. Тогда не выбрасываем их, а оставляем без проверки.
+    # страховка: если не прошёл НИ ОДИН hysteria2 — скорее всего UDP с раннера не ходит
     if hy_items:
         hy_cfgs = {it[1] for it in hy_items}
         hy_alive = sum(1 for a in alive if a[2] in hy_cfgs)
@@ -1522,6 +1583,7 @@ def main():
             for idx, cfg, _ in hy_items:
                 keep_unchecked_udp(idx, cfg, "hysteria2: проверка не сработала ни у одного")
 
+    tcp_alive = 0
     if legacy_items:
         log(f"🔍 Запасная проверка TCP+TLS: {len(legacy_items)} конфигов")
         lat = legacy_check_many([(i, c) for i, c in legacy_items])
@@ -1529,18 +1591,33 @@ def main():
             if lat.get(idx) is None:
                 dead.append((cfg, "нет ответа (TCP/TLS)"))
             else:
-                # слабая проверка — ставим после тех, что подтверждены реальным трафиком
+                tcp_alive += 1
                 alive.append((float(MAX_LATENCY_MS), idx, cfg))
+    alive.extend(paid_unchecked)
 
     elapsed = time.perf_counter() - t0
     reasons = Counter(r.split(":")[0] for _, r in dead)
-    log(f"\n✅ Рабочих (реальный трафик): {real_alive} | по TCP+TLS: {len(alive) - real_alive} | "
+    log(f"\n✅ Рабочих (реальный трафик): {real_alive} | по TCP+TLS: {tcp_alive} | "
         f"❌ Отброшено: {len(dead)} | ⏱ {elapsed:.0f} с")
     for reason, n in reasons.most_common():
         log(f"   • {reason}: {n}")
-    if alive:
-        lats = sorted(a[0] for a in alive)
+    lats = sorted(a[0] for a in alive if 0 < a[0] < MAX_LATENCY_MS)
+    if lats:
         log(f"⚡ Лучшее время запроса: {int(lats[0])} мс | медиана: {int(lats[len(lats) // 2])} мс")
+
+    # статистика по источникам: сразу видно, дохнут ли платные
+    alive_keys = {link_key(c) for _, _, c in alive} | {link_key(c) for _, c in udp_items}
+    all_stats = paid_stats + open_stats
+    log("\n📈 По источникам (живых/всего):")
+    for s in all_stats:
+        s["alive"] = sum(1 for k in s["keys"] if k in alive_keys)
+        log(f"   {s['label']}: {s['alive']}/{s['total']}")
+    paid_found = sum(s["total"] for s in paid_stats)
+    paid_alive_cnt = sum(s["alive"] for s in paid_stats)
+    free_found = sum(s["total"] for s in open_stats)
+    free_alive_cnt = sum(s["alive"] for s in open_stats)
+    if paid_found and paid_alive_cnt == 0:
+        warn("Все платные конфиги не прошли проверку — они уйдут из подписки")
 
     if DEAD_FILE:
         try:
@@ -1551,11 +1628,14 @@ def main():
             warn(f"Не удалось записать {DEAD_FILE}: {e}")
 
     summary = ["### Проверка подписки", "",
-               f"- Платных (в начале, без проверки): **{len(paid)}**",
-               f"- Рабочих (реальный трафик): **{real_alive}**",
-               f"- По TCP+TLS: {len(alive) - real_alive}",
-               f"- UDP без проверки: {len(udp_items)}",
-               f"- Отброшено: {len(dead)}", "", "| Причина | Кол-во |", "|---|---|"]
+               f"- 💎 Платных живых/всего: **{paid_alive_cnt}/{paid_found}** (+{len(paid_nocheck)} без проверки)",
+               f"- ✅ Рабочих (реальный трафик): **{real_alive}**",
+               f"- 🟡 По TCP+TLS: {tcp_alive}",
+               f"- ❔ UDP без проверки: {len(udp_items)}",
+               f"- ❌ Отброшено: {len(dead)}", "",
+               "| Источник | Живых/всего |", "|---|---|"]
+    summary += [f"| {s['label']} | {s['alive']}/{s['total']} |" for s in all_stats]
+    summary += ["", "| Причина отсева | Кол-во |", "|---|---|"]
     summary += [f"| {r} | {n} |" for r, n in reasons.most_common()]
     write_summary(summary)
 
@@ -1566,29 +1646,28 @@ def main():
         warn(f"Ядро отвергло {rejected} из {len(xray_items)} конфигов — вероятно, изменился формат "
              "настроек Xray. Подписку не трогаем, см. dead.txt")
         return 0
-    if len(alive) < MIN_WORKING:
-        warn(f"Рабочих всего {len(alive)} (< {MIN_WORKING}) — похоже на сбой проверки. "
-             "Подписку не трогаем")
+    if len(alive) + len(paid_nocheck) < MIN_WORKING:
+        warn(f"Рабочих всего {len(alive)} (< {MIN_WORKING}) — похоже на сбой проверки. Подписку не трогаем")
         return 0
 
-    # 6. платные в начало как есть, открытые — по качеству + красивая сортировка
+    # 6. сборка: все вместе, быстрые наверх; платные не выделены (только в статистике)
     alive.sort(key=lambda x: x[0])
-    udp_entries = [(float("inf"), idx, cfg) for idx, cfg in udp_items]
-    public_limit = max(0, MAX_CONFIGS - len(paid))
-    chosen = (alive + udp_entries)[:public_limit]
-    final = paid + arrange_and_rename(chosen)
-    log(f"✂️ Платных в начало: {len(paid)} | открытых оставлено: {len(chosen)} (общий лимит {MAX_CONFIGS})")
-    write_atomic(OUTPUT_FILE, "".join(c + "\n" for c in final))
-    log(f"✅ Сохранено в {OUTPUT_FILE}")
+    rows = alive + [(float("inf"), idx, cfg) for idx, cfg in udp_items]
+    chosen = rows[:max(0, MAX_CONFIGS - len(paid_nocheck))]
+    final = paid_nocheck + arrange_and_rename(chosen)
+    unchecked_cnt = len(udp_items) + len(paid_nocheck)
+    headers = build_headers(len(final), paid_alive_cnt, paid_found, free_alive_cnt, free_found, unchecked_cnt, userinfos)
+    log(f"✂️ Оставлено: {len(chosen)} (лимит {MAX_CONFIGS}) + {len(paid_nocheck)} без проверки")
+    write_atomic(OUTPUT_FILE, "".join(l + "\n" for l in headers + final))
+    log(f"✅ Сохранено в {OUTPUT_FILE}: {len(final)} конфигов + шапка ({len(headers)} строк)")
     return 0
-
 
 if __name__ == "__main__":
     try:
         code = main()
     except SystemExit:
         raise
-    except Exception as e:  # любая неожиданная ошибка не должна ронять экшен и портить подписку
+    except Exception as e:
         warn(f"Непредвиденная ошибка: {type(e).__name__}: {e} — подписку не трогаем")
         import traceback
         traceback.print_exc()
